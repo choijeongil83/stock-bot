@@ -1,33 +1,47 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-통합 신호봇 U1.1 — 업비트 코인(15분봉) + 한투 국내·미국 주식(일봉) 통합 스윙 매수 신호 → 텔레그램 발송
+통합 신호봇 M1.1 — 코인(업비트 15분봉) + 국내·미국 주식(일봉 스윙)을 한 프로그램에서
 
-구성
-  - 🪙 코인(COIN) : 업비트 원화 15분봉 (목표 +5~10%, 손절 -2.5~5%, 최대 24시간, 14일 사전 학습)
-  - 🇰🇷 국내(KR)   : 한투 일봉 15:45 분석 (목표 +6~10%, 손절 -3~5%, 최대 7거래일, 2년 사전 학습 + 튜닝)
-  - 🇺🇸 미국(US)   : 한투 일봉 뉴욕 16:35 분석 (목표 +6~10%, 손절 -3~5%, 최대 7거래일, 2년 사전 학습 + 튜닝)
+  🪙 코인  : 15분마다 분석, 24시간 발송. 목표 +5~10%, 손절 −2.5~5%, 최대 24시간 보유
+  🇰🇷 국내 : 15:45 장 마감 후 분석 → 퇴근 후 확인 → 다음 날 09:00 예약 매수
+  🇺🇸 미국 : 뉴욕 16:40(한국 아침 6~7시) 분석 → 아침에 확인 → 그날 밤 예약 매수
+             주식은 목표 +6~10%, 손절 −3~5%, 최대 7거래일, 매수 상한 = 종가 +2%
 
-U1.1 안정화 패치 내역
-  1. DB_DIR 환경변수 지원: 재부팅·재배포 시 코인/국내/미국 모든 학습 DB가 영구 디스크에 안전하게 보존됨
-  2. 사전 학습(warmup) 종료 시 미청산 가상 대기열(obs/shadow) 완벽 초기화로 실전 통계 오염 차단
-  3. 미국 주식 일봉 API 조회 시 기준일(BYMD) 명시적 전달 및 장 마감 확정 대기(16:35)로 누락 방지
-  4. 일일 자정/장 마감 시 희귀 패턴(표본 2 미만, 30일 이상 미관측) 자동 정리로 장기 무중단 메모리 최적화
+학습 구조 (시장마다 따로 학습)
+  관찰 후 발송 · 패턴 학습 · 전략×방향별 역신호 · 평균 수익 기준 폐기/복귀 · 확률 보정 ·
+  약한 칸 차단 · 과매도 반등 조건 자동 조정(앞 기간 학습 → 처음 보는 뒤 기간 검증) · 켤 때 사전 학습
+
+M1.1 변경점
+  - DB_DIR 하나로 모든 DB·KIS 토큰 저장 위치 지정 (클라우드 영구 디스크용)
+  - 주식: 장 마감 직후 일봉이 늦게 올라와도 그날을 건너뛰지 않고 최대 90분간 다시 시도
+  - 미국 분석 16:40으로 늦춤 + 기준일 명시해서 당일 봉 누락 방지
+  - 거의 사라진 패턴 기록 자동 정리(저장 속도), DB 동시 접근 안정화(WAL)
+
+M1.0 변경점
+  - 코인 C2.2 + 주식 D1.0 통합 (텔레그램 봇 하나, 명령어 뒤에 시장 이름: /stats 코인, /stats 국내)
+  - 발송 조건에 '예상 평균 수익 > 0' 추가 — 적중률만 손익분기를 넘고 실제론 손해인 신호를 걸러냄
+    (기간 만료·갭 청산은 목표만큼 못 벌어서 적중률만으론 부족했음)
+  - 코인 DB·학습·조정 결과는 C2.2 것을 그대로 이어서 씀 (signalbot_COIN15.db)
 
 실행
-  실전 : python unified_signal_bot.py
+  실전       : python signal_bot.py
+  시뮬레이션 : python signal_bot.py --simulate coin   /   --simulate stock
 
 환경 변수
-  TELEGRAM_TOKEN                텔레그램 봇 토큰 (1개만 사용)
-  TELEGRAM_CHAT_ID              알림 받을 채팅방 ID
-  ENABLED_BOTS=COIN,KR,US       켤 봇 선택 (기본: 전체, 한투 키 없으면 KR,US 자동 비활성화)
-  DB_DIR=.                      DB 파일 저장 폴더 (클라우드 영구 디스크 마운트 경로 권장)
-  KIS_APP_KEY, KIS_APP_SECRET   한국투자증권 Open API 키 (KR, US 사용 시 필수)
+  DB_DIR=/var/data              DB·토큰 저장 폴더 (Render 영구 디스크 경로 등, 기본: 현재 폴더)
+  MARKETS=COIN,KR,US            켤 시장 (기본: 코인 + KIS 키가 있으면 국내·미국)
+  TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
+  KIS_APP_KEY, KIS_APP_SECRET   한국투자증권 Open API (국내·미국에 필요)
   KIS_MOCK=1                    모의투자 서버
   COIN_UNIVERSE=50              코인 감시 종목 수
-  COIN_EXCLUDE_WARNING=1        코인 유의 종목 제외
-  KR_WATCHLIST / US_WATCHLIST   주식 감시 종목 덮어쓰기
+  COIN_EXCLUDE_WARNING=1        유의 종목 제외
+  KR_WATCHLIST / US_WATCHLIST   주식 감시 목록 덮어쓰기
   COST_KR=0.25, COST_US=0.30    주식 왕복 비용(%)
+  SET_<이름>=값                 코인 설정 덮어쓰기 (예전 방식 그대로, 예: SET_SEND_WEAK=0)
+  SET_STOCK_<이름>=값           주식 설정 덮어쓰기 (예: SET_STOCK_HOLD_DAYS=5)
+
+※ 정보 제공용 신호입니다. 매매 판단과 손익 책임은 사용자 본인에게 있습니다.
 """
 
 import os
@@ -39,6 +53,7 @@ import random
 import bisect
 import sqlite3
 import logging
+import argparse
 import threading
 import itertools
 from datetime import datetime, timedelta, time as dtime
@@ -47,20 +62,96 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import requests
 
-VERSION = "U1.1"
+VERSION = "M1.1"
 KST = ZoneInfo("Asia/Seoul")
-log = logging.getLogger("unifiedbot")
+log = logging.getLogger("signalbot")
+DB_DIR = os.getenv("DB_DIR", ".")
 
-# ─────────────────────────────────────────────────────────────
-# 공통 설정 및 유틸
-# ─────────────────────────────────────────────────────────────
+
+def dpath(name):
+    os.makedirs(DB_DIR, exist_ok=True)
+    return name if os.path.isabs(name) else os.path.join(DB_DIR, name)
 DN = {"L": "매수", "S": "하락"}
 STRATS = ("모멘텀", "평균회귀", "돌파", "패턴")
 SIDS = tuple("%s·%s" % (s, DN[d]) for s in STRATS for d in ("L", "S"))
 
 
+def _override(cfg, *prefixes):
+    for k, v in list(cfg.items()):
+        for pre in prefixes:
+            e = os.getenv(pre + k)
+            if e is not None:
+                cfg[k] = type(v)(e)
+    return cfg
+
+
+# 코인 설정
+CC = _override({
+    "UNIVERSE_SIZE": int(os.getenv("COIN_UNIVERSE", 50)),
+    "UNIVERSE_REFRESH_MIN": 60,
+    "HORIZON_MIN": 1440,
+    "STOP_MIN_PCT": 2.5, "STOP_MAX_PCT": 5.0, "STOP_ATR_MULT": 2.5, "RR": 2.0,
+    "COST": 0.15,
+    "EDGE": 0.03,                  # 강한 신호: 적중률이 손익분기 + 이만큼
+    "RET_EDGE": 0.3,               # 강한 신호: 예상 평균 수익이 이만큼(%) 이상
+    "MIN_SAMPLES": 20, "PAT_STRAT_MIN_N": 40, "PAT_SHRINK": 20.0,
+    "STRAT_MIN_N": 20, "STRAT_KILL_N": 40, "FLIP_MARGIN": 0.3,
+    "BLOCK_MIN_N": 15, "BLOCK_MARGIN": 0.05,
+    "OBS_EVERY_MIN": 60,
+    "MAX_SIGNALS_DAY": 40, "SYMBOL_COOLDOWN_MIN": 120,
+    "SEND_WEAK": 1, "SEND_SHORT": 0,
+    "DAILY_DECAY": 0.9,
+    "ENTRY_SLIP_PCT": 1.5, "ENTRY_VALID_MIN": 120,
+    "WARMUP_DAYS": 14, "WARMUP_POOL": 80,
+    "TUNE_TRAIN_DAYS": 14, "TUNE_VAL_DAYS": 7, "TUNE_MIN_TRAIN": 40, "TUNE_MIN_VAL": 15,
+    "RETUNE_DAYS": 7,
+}, "SET_", "SET_COIN_")
+
+# 주식 설정
+SC = _override({
+    "HOLD_DAYS": 7,
+    "STOP_MIN_PCT": 3.0, "STOP_MAX_PCT": 5.0, "STOP_ATR_MULT": 1.0, "RR": 2.0,
+    "ENTRY_SLIP_PCT": 2.0,
+    "EDGE": 0.03, "RET_EDGE": 0.5,
+    "SEND_WEAK": 1, "SEND_SHORT": 0,
+    "MIN_SAMPLES": 30, "PAT_STRAT_MIN_N": 60, "PAT_SHRINK": 30.0,
+    "STRAT_MIN_N": 30, "STRAT_KILL_N": 60, "FLIP_MARGIN": 0.5,
+    "BLOCK_MIN_N": 20, "BLOCK_MARGIN": 0.05,
+    "MAX_SIGNALS_DAY": 10, "SYMBOL_COOLDOWN_DAYS": 7,
+    "DAILY_DECAY": 0.99,
+    "HISTORY_DAYS": 730,
+    "TUNE_VAL_DAYS": 120, "TUNE_MIN_TRAIN": 60, "TUNE_MIN_VAL": 25,
+    "RETUNE_DAYS": 30,
+    "KR_RANK_N": 30, "UNIVERSE_SIZE": 60,
+}, "SET_STOCK_")
+
+
+# ─────────────────────────────────────────────────────────────
+# 공통 유틸
+# ─────────────────────────────────────────────────────────────
 def opp(d):
     return "S" if d == "L" else "L"
+
+
+def patterns_of(tags, kmax=3):
+    out = []
+    for k in range(1, kmax + 1):
+        for combo in itertools.combinations(tags, k):
+            out.append("+".join(combo))
+    return out
+
+
+def day_diff(a, b):
+    return (datetime.strptime(b, "%Y%m%d") - datetime.strptime(a, "%Y%m%d")).days
+
+
+def dur(mins):
+    h, m = divmod(int(mins), 60)
+    return ("%d시간 %d분" % (h, m)) if h else ("%d분" % m)
+
+
+def _f(x):
+    return float(str(x).replace(",", "")) if x not in (None, "") else 0.0
 
 
 class BetaStats:
@@ -87,6 +178,11 @@ class BetaStats:
         r = self.d.get(key)
         return r[2] / r[3] if r and r[3] else 0.0
 
+    def shrunk_ret(self, key, k=10.0):
+        """표본이 적으면 0 쪽으로 당긴 평균 수익"""
+        r = self.d.get(key)
+        return r[2] / (r[3] + k) if r else 0.0
+
     def sample(self, key):
         r = self.d.get(key) or [0, 0, 0, 0]
         return random.betavariate(r[0] + 1, r[1] + 1)
@@ -95,55 +191,317 @@ class BetaStats:
         for r in self.d.values():
             for i in range(4):
                 r[i] *= f
+        self.prune()
 
-    def prune(self, min_n=1.2):
-        """감쇠 후 표본 가중치가 극히 낮은 희귀 조합을 정리해 DB/메모리 비대화 방지"""
-        dead = [k for k, r in self.d.items() if not k.startswith("_") and r[3] < min_n]
-        for k in dead:
+    def prune(self, min_n=0.5):
+        """감쇠로 표본이 거의 0이 된 기록은 지움 (저장 파일이 끝없이 커지는 것 방지)"""
+        for k in [k for k, r in self.d.items() if r[3] < min_n]:
             del self.d[k]
-        return len(dead)
+
+
+# ─────────────────────────────────────────────────────────────
+# 텔레그램 (모든 시장이 한 봇·한 방 공유)
+# ─────────────────────────────────────────────────────────────
+class Telegram:
+    def __init__(self, hub, enabled=True):
+        self.hub = hub
+        self.token = os.getenv("TELEGRAM_TOKEN", "")
+        self.chat = os.getenv("TELEGRAM_CHAT_ID", "")
+        self.enabled = enabled and bool(self.token)
+        self.offset = 0
+        self.lock = threading.Lock()
+        self.quiet = False
+
+    def send(self, text, chat=None):
+        if self.quiet:
+            return
+        chat = chat or self.chat
+        with self.lock:
+            if not self.enabled or not chat:
+                print("\n" + text + "\n" + "─" * 40)
+                return
+            for part in [text[i:i + 3900] for i in range(0, len(text), 3900)]:
+                try:
+                    requests.post("https://api.telegram.org/bot%s/sendMessage" % self.token,
+                                  json={"chat_id": chat, "text": part, "disable_web_page_preview": True}, timeout=10)
+                except Exception as e:
+                    log.warning("텔레그램 발송 실패: %s", e)
+
+    def poll_forever(self):
+        if not self.enabled:
+            return
+        while True:
+            try:
+                r = requests.get("https://api.telegram.org/bot%s/getUpdates" % self.token,
+                                 params={"offset": self.offset, "timeout": 30}, timeout=40).json()
+                for u in r.get("result", []):
+                    self.offset = u["update_id"] + 1
+                    msg = u.get("message") or u.get("channel_post") or {}
+                    chat_id = str(msg.get("chat", {}).get("id", ""))
+                    text = (msg.get("text") or "").strip()
+                    if not text:
+                        continue
+                    if not self.chat:
+                        self.send("이 채팅방의 chat_id는 %s 예요.\nTELEGRAM_CHAT_ID=%s 로 설정하고 봇을 다시 켜 주세요."
+                                  % (chat_id, chat_id), chat=chat_id)
+                        continue
+                    if chat_id != self.chat or not text.startswith("/"):
+                        continue
+                    parts = text.split()
+                    self.send(self.hub.command(parts[0].split("@")[0].lower(), parts[1:]))
+            except Exception as e:
+                log.warning("텔레그램 수신 오류: %s", e)
+                time.sleep(5)
+
+
+# ─────────────────────────────────────────────────────────────
+# 공통 학습기 (코인·주식 봇이 물려받음)
+# ─────────────────────────────────────────────────────────────
+class LearnerBase:
+    key = label = flag = ""
+    tag_desc = {}
+
+    def _open_db(self, db_path, schema):
+        self.db = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+        self.db.execute(schema)
+        self.db.commit()
+        self.pat = BetaStats(self._load("pat"))         # 패턴|방향
+        self.strat = BetaStats(self._load("strat"))     # 전략·방향|정/역
+        self.cell = BetaStats(self._load("cell"))       # 전략·방향|정/역|장세(시간대)
+        self.calib = BetaStats(self._load("calib"))     # 전략·방향|확률 구간
+        self.state = self._load("state") or {}
+
+    def _load(self, k):
+        row = self.db.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _save_kv(self, runtime):
+        for k, obj in (("pat", self.pat.d), ("strat", self.strat.d), ("cell", self.cell.d),
+                       ("calib", self.calib.d), ("state", self.state), ("runtime", runtime)):
+            self.db.execute("REPLACE INTO kv VALUES (?,?)", (k, json.dumps(obj, ensure_ascii=False)))
+        self.db.commit()
+
+    def tg(self, text):
+        if not self.quiet:
+            self.send_raw("%s %s | %s" % (self.flag, self.label, text))
+
+    def be(self, s, t):
+        return (s + self.cost) / (t + s)
+
+    def calibrate(self, p, sid):
+        b = "%s|b%02d" % (sid, min(19, int(p * 20)))
+        if self.calib.n(b) < 5:
+            return p
+        r = self.calib.d[b]
+        return (r[0] + p * 15.0) / (r[0] + r[1] + 15.0)
+
+    def strat_mode(self, sid):
+        """평균 수익(비용 반영) 기준 — 손익비 2배에선 적중 40%도 흑자라 적중률로 자르면 안 됨"""
+        c = self.c
+        n = self.strat.n(sid + "|정")
+        rn, rf = self.strat.avg_ret(sid + "|정"), self.strat.avg_ret(sid + "|역")
+        mode = "역" if (not sid.startswith("패턴") and n >= c["STRAT_MIN_N"]
+                       and rf > rn + c["FLIP_MARGIN"] and rf > 0) else "정"
+        best = rf if mode == "역" else rn
+        return mode, not (n >= c["STRAT_KILL_N"] and best < 0), n
+
+    def update_states(self):
+        for sid in SIDS:
+            mode, active, n = self.strat_mode(sid)
+            new = "폐기" if not active else ("역신호" if mode == "역" else "정상")
+            old = self.state.get(sid)
+            if old != new:
+                self.state[sid] = new
+                if old is not None and n >= self.c["STRAT_MIN_N"] and not self.learn_only:
+                    self.tg("⚙️ 전략 상태 변경: %s  %s → %s (정 평균 %+.2f%% · 역 %+.2f%% · 표본 %d)"
+                            % (sid, old, new, self.strat.avg_ret(sid + "|정"), self.strat.avg_ret(sid + "|역"), n))
+
+    def cell_blocked(self, sid, mode, bkt, be):
+        key = "%s|%s|%s" % (sid, mode, bkt)
+        return self.cell.n(key) >= self.c["BLOCK_MIN_N"] and self.cell.mean(key) < be - self.c["BLOCK_MARGIN"]
+
+    def pat_rate(self, key, d):
+        base = self.pat.mean("_전체|" + d)
+        r = self.pat.d.get(key)
+        if not r:
+            return base
+        k = self.c["PAT_SHRINK"]
+        return (r[0] + base * k) / (r[0] + r[1] + k)
+
+    def pat_ret(self, key, d):
+        base = self.pat.avg_ret("_전체|" + d)
+        r = self.pat.d.get(key)
+        if not r:
+            return base
+        k = self.c["PAT_SHRINK"]
+        return (r[2] + base * k) / (r[3] + k)
+
+    def pattern_evidence(self, tags, d, min_n=None):
+        """(적중률, 평균 수익, 대표 패턴) — 표본 충분한 것 중 가장 구체적인 단계의 표본 가중 평균"""
+        min_n = min_n or self.c["MIN_SAMPLES"]
+        best, best_s, by_k = None, -1, {}
+        for p in patterns_of(tags):
+            key = p + "|" + d
+            n = self.pat.n(key)
+            if n < min_n:
+                continue
+            k = p.count("+") + 1
+            w, sp, sr = by_k.get(k, (0.0, 0.0, 0.0))
+            by_k[k] = (w + n, sp + self.pat_rate(key, d) * n, sr + self.pat_ret(key, d) * n)
+            s = self.pat.sample(key)
+            if s > best_s:
+                best, best_s = p, s
+        if not by_k:
+            return None, None, None
+        w, sp, sr = by_k[max(by_k)]
+        return sp / w, sr / w, best
+
+    def decide(self, f, tags, rules, S, T, base, shadow_ok, name):
+        """후보 전략들을 채점하고 그림자 신호를 남긴 뒤, 발송할 만한 최고 후보를 돌려줌"""
+        c = self.c
+        be = self.be(S, T)
+        cands = list(rules)
+        for d in (("L", "S") if c["SEND_SHORT"] else ("L",)):
+            _, _, bp = self.pattern_evidence(tags, d, c["PAT_STRAT_MIN_N"])
+            if bp and self.pat_rate(bp + "|" + d, d) >= be and self.pat_ret(bp + "|" + d, d) >= c["RET_EDGE"]:
+                cands.append(("패턴", d))
+        best = None
+        for s, d0 in cands:
+            sid = "%s·%s" % (s, DN[d0])
+            mode, active, n = self.strat_mode(sid)
+            deff = opp(d0) if mode == "역" else d0
+            mkey = sid + ("|역" if mode == "역" else "|정")
+            p_pat, r_pat, bp = self.pattern_evidence(tags, deff, c["PAT_STRAT_MIN_N"] if s == "패턴" else None)
+            p_strat, r_strat = self.strat.mean(mkey), self.strat.shrunk_ret(mkey)
+            if s == "패턴" and bp:   # 패턴 하나만 고르면 운 좋은 패턴이 뽑히기 쉬워서 전략 전체 성적과 섞음
+                p_raw = 0.5 * self.pat_rate(bp + "|" + deff, deff) + 0.5 * p_strat
+                er = 0.5 * self.pat_ret(bp + "|" + deff, deff) + 0.5 * r_strat
+            elif p_pat is not None:
+                p_raw, er = 0.5 * p_strat + 0.5 * p_pat, 0.5 * r_strat + 0.5 * r_pat
+            else:
+                p_raw, er = p_strat, r_strat
+            if shadow_ok(sid):
+                self.pending.append(dict(base, kind="shadow", sid=sid, d0=d0, deff=deff, praw=p_raw,
+                                         bucket=f["bucket"], dirs=["L", "S"]))
+            p = self.calibrate(p_raw, sid)
+            if not (active and n >= c["STRAT_MIN_N"]) or (deff == "S" and not c["SEND_SHORT"]):
+                continue
+            if self.cell_blocked(sid, mode, f["bucket"], be) or p < be or er < c["RET_EDGE"] / 2:
+                continue
+            grade = "강" if (p >= be + c["EDGE"] and er >= c["RET_EDGE"]) else "약"
+            if grade == "약" and not c["SEND_WEAK"]:
+                continue
+            if s == "평균회귀" and p_pat is not None and p_pat < be:
+                continue
+            score = self.strat.sample(mkey) + (p - be) + er / 10 + (0.1 if grade == "강" else 0)
+            if not best or score > best["score"]:
+                best = {"score": score, "strat": s, "sid": sid, "mode": mode, "dir": deff, "p": p, "be": be,
+                        "er": er, "pattern": bp, "S": S, "T": T, "f": f, "tags": tags, "grade": grade, "name": name}
+        return best
+
+    def learn(self, rec):
+        res = rec["res"]
+        if rec["kind"] == "obs":
+            for d in ("L", "S"):
+                if res[d][0] is None:
+                    continue
+                self.pat.add("_전체|" + d, res[d][0], res[d][1])
+                for p in patterns_of(rec["tags"]):
+                    self.pat.add(p + "|" + d, res[d][0], res[d][1])
+        elif rec["kind"] == "shadow":
+            sid, d0, b = rec["sid"], rec["d0"], rec["bucket"]
+            a, o = res[d0], res[opp(d0)]
+            if a[0] is not None:
+                self.strat.add(sid + "|정", a[0], a[1])
+                self.cell.add("%s|정|%s" % (sid, b), a[0], a[1])
+            if o[0] is not None:
+                self.strat.add(sid + "|역", o[0], o[1])
+                self.cell.add("%s|역|%s" % (sid, b), o[0], o[1])
+            e = res[rec["deff"]]
+            if e[0] is not None:
+                self.calib.add("%s|b%02d" % (sid, min(19, int(rec["praw"] * 20))), e[0], e[1])
+
+    def explain(self, tags, d):
+        base = self.pat.mean("_전체|" + d)
+        pro, con = [], []
+        for t in tags:
+            key = t + "|" + d
+            if t not in self.tag_desc or self.pat.n(key) < self.c["MIN_SAMPLES"]:
+                continue
+            lift = (self.pat.mean(key) - base) * 100
+            if lift >= 4:
+                pro.append((lift, "%s (평소보다 적중 %+.0f%%p)" % (self.tag_desc[t], lift)))
+            elif lift <= -4:
+                con.append((lift, "%s (평소보다 적중 %+.0f%%p)" % (self.tag_desc[t], lift)))
+        pro.sort(reverse=True)
+        con.sort()
+        return [x for _, x in pro[:3]], [x for _, x in con[:2]]
+
+    def clear_stats(self):
+        for st in (self.pat, self.strat, self.cell, self.calib):
+            st.d.clear()
+        self.pending = [r for r in self.pending if r["kind"] == "sent"]
+        for sid in SIDS:
+            self.state.pop(sid, None)
+
+    def buy_paths(self):
+        return [s for s in SIDS if (s.endswith("매수") and self.state.get(s) == "정상")
+                or (s.endswith("하락") and self.state.get(s) == "역신호")]
+
+    # 공통 명령어
+    def cmd_strategy(self):
+        out = ["🧠 전략 상태 (그림자 신호 · 평균 수익은 비용 반영)"]
+        for sid in SIDS:
+            n = self.strat.n(sid + "|정")
+            if n < 1:
+                continue
+            out.append("· %s [%s] 표본 %d | 정 %.0f%% (%+.2f%%) | 역 %.0f%% (%+.2f%%)" % (
+                sid, self.state.get(sid, "정상"), n, self.strat.mean(sid + "|정") * 100, self.strat.avg_ret(sid + "|정"),
+                self.strat.mean(sid + "|역") * 100, self.strat.avg_ret(sid + "|역")))
+        out.append("과매도 반등 조건: " + self.mr_text())
+        out.append("매수로 이어지는 전략: " + (", ".join(self.buy_paths()) or "없음"))
+        return "\n".join(out)
+
+    def cmd_flip(self):
+        out = ["🔁 역신호 현황 (평균 수익 기준)"]
+        for sid in SIDS:
+            if sid.startswith("패턴"):
+                continue
+            mode, _, n = self.strat_mode(sid)
+            gap = self.strat.avg_ret(sid + "|역") - self.strat.avg_ret(sid + "|정")
+            out.append("· %s: %s (역-정 %+.2f%%p, 표본 %d)" % (sid, "역신호" if mode == "역" else "정방향", gap, n))
+        return "\n".join(out)
+
+    def cmd_patterns(self):
+        mn = self.c["MIN_SAMPLES"]
+        items = sorted(((self.pat_ret(k, "L"), self.pat_rate(k, "L"), r[3], k) for k, r in self.pat.d.items()
+                        if r[3] >= mn and not k.startswith("_") and k.endswith("|L")), reverse=True)
+        if not items:
+            return "아직 표본 %d개를 넘은 패턴이 없어요." % mn
+        out = ["🔎 매수 상위 패턴 (보정 평균 수익순)"]
+        for er, m, n, key in items[:8]:
+            out.append("· %s | 평균 %+.2f%% · 적중 %.0f%% · 표본 %d" % (key[:-2], er, m * 100, n))
+        return "\n".join(out)
+
+    def cmd_blocked(self):
+        c = self.c
+        be = self.be(c["STOP_MIN_PCT"], c["STOP_MIN_PCT"] * c["RR"])
+        out = []
+        for key, r in self.cell.d.items():
+            sid, mo, b = key.split("|")
+            if self.cell_blocked(sid, mo, b, be):
+                out.append("· %s / %s / %s — 적중 %.0f%% (표본 %d)" % (sid, "정방향" if mo == "정" else "역방향", b,
+                                                                  self.cell.mean(key) * 100, r[3]))
+        return ("🚫 차단된 칸 (손익분기 %.0f%% 기준)\n" % (be * 100) + "\n".join(out)) if out else "차단된 칸이 없어요."
 
 
 # ═════════════════════════════════════════════════════════════
-# PART 1. 코인 신호봇 엔진 (업비트 15분봉)
+# 🪙 코인 (업비트 15분봉)
 # ═════════════════════════════════════════════════════════════
-COIN_BAR = 15
-COIN_CFG = {
-    "UNIVERSE_SIZE": int(os.getenv("COIN_UNIVERSE", 50)),
-    "UNIVERSE_REFRESH_MIN": 60,
-    "HORIZON_MIN": 1440,
-    "STOP_MIN_PCT": 2.5,
-    "STOP_MAX_PCT": 5.0,
-    "STOP_ATR_MULT": 2.5,
-    "RR": 2.0,
-    "COST": 0.15,
-    "EDGE": 0.03,
-    "MIN_SAMPLES": 20,
-    "PAT_STRAT_MIN_N": 40,
-    "PAT_SHRINK": 20.0,
-    "STRAT_MIN_N": 20,
-    "STRAT_KILL_N": 40,
-    "FLIP_MARGIN": 0.3,
-    "BLOCK_MIN_N": 15,
-    "BLOCK_MARGIN": 0.05,
-    "OBS_EVERY_MIN": 60,
-    "MAX_TAGS_IN_PATTERN": 3,
-    "MAX_SIGNALS_DAY": 40,
-    "SYMBOL_COOLDOWN_MIN": 120,
-    "SEND_WEAK": 1,
-    "SEND_SHORT": 0,
-    "DAILY_DECAY": 0.98,
-    "ENTRY_SLIP_PCT": 1.5,
-    "ENTRY_VALID_MIN": 120,
-    "WARMUP_DAYS": 14,
-    "WARMUP_POOL": 80,
-}
-for _k, _v in list(COIN_CFG.items()):
-    _env = os.getenv("COIN_SET_" + _k) or os.getenv("SET_" + _k)
-    if _env is not None:
-        COIN_CFG[_k] = type(_v)(_env)
-
-COIN_PROXY = "KRW-BTC"
+BAR = 15
+PROXY = "KRW-BTC"
 EXCLUDE_COIN = ("KRW-USDT", "KRW-USDC", "KRW-USD1")
 
 
@@ -160,24 +518,13 @@ def add_min(key, m):
 
 
 def floor_bar(dt):
-    return dt.replace(minute=dt.minute - dt.minute % COIN_BAR, second=0, microsecond=0)
+    return dt.replace(minute=dt.minute - dt.minute % BAR, second=0, microsecond=0)
 
 
-def coin_price_step(p, digits=4):
-    if p <= 0:
-        return 1
-    return 10 ** (math.floor(math.log10(p)) - digits + 1)
-
-
-def coin_round_price(p, mode="near"):
-    step = coin_price_step(p)
-    if mode == "down":
-        v = math.floor(p / step) * step
-    elif mode == "up":
-        v = math.ceil(p / step) * step
-    else:
-        v = round(p / step) * step
-    return round(v, 8)
+def coin_round(p, mode="near"):
+    step = 10 ** (math.floor(math.log10(p)) - 3) if p > 0 else 1
+    f = {"down": math.floor, "up": math.ceil}.get(mode, round)
+    return round(f(p / step) * step, 8)
 
 
 def coin_fmt(p):
@@ -197,34 +544,25 @@ def coin_bucket(key):
     return "새벽"
 
 
-def coin_breakeven(s, t):
-    return (s + COIN_CFG["COST"]) / (t + s)
-
-
-def coin_dur(mins):
-    h, m = divmod(int(mins), 60)
-    return ("%d시간 %d분" % (h, m)) if h else ("%d분" % m)
-
-
 def fill_gaps(out, keep=200):
     if not out:
         return out
     filled = [out[0]]
     for b in out[1:]:
         prev = filled[-1]
-        t = add_min(prev["t"], COIN_BAR)
+        t = add_min(prev["t"], BAR)
         n = 0
         while t < b["t"] and n < 500:
             pc = prev["c"]
             filled.append({"t": t, "o": pc, "h": pc, "l": pc, "c": pc, "v": 0.0})
-            t = add_min(t, COIN_BAR)
+            t = add_min(t, BAR)
             n += 1
         filled.append(b)
     return filled[-keep:] if keep else filled
 
 
 def parse_candles(rows, now):
-    last_full = _tk(floor_bar(now) - timedelta(minutes=COIN_BAR))
+    last_full = _tk(floor_bar(now) - timedelta(minutes=BAR))
     seen = {}
     for r in rows:
         try:
@@ -305,19 +643,19 @@ class UpbitData:
         return [t["market"] for t in tick[:size]]
 
     def bars(self, code):
-        rows = self._get("/candles/minutes/%d" % COIN_BAR, {"market": code, "count": 200})
+        rows = self._get("/candles/minutes/%d" % BAR, {"market": code, "count": 200})
         if not isinstance(rows, list) or not rows:
             return None
         return fill_gaps(parse_candles(rows, self.now()))
 
     def history(self, code, days):
-        need = days * 1440 // COIN_BAR + 120
+        need = days * 1440 // BAR + 120
         rows, to = [], None
         while len(rows) < need:
             params = {"market": code, "count": 200}
             if to:
                 params["to"] = to
-            part = self._get("/candles/minutes/%d" % COIN_BAR, params)
+            part = self._get("/candles/minutes/%d" % BAR, params)
             if not isinstance(part, list) or not part:
                 break
             rows.extend(part)
@@ -330,15 +668,19 @@ class UpbitData:
         return "%s(%s)" % (self.names.get(code, code), code.replace("KRW-", ""))
 
 
-class CoinHistData:
-    def __init__(self, hist, pool, names=None):
+class CoinReplay:
+    """과거 15분봉 재생 — 사전 학습·시뮬레이션"""
+
+    def __init__(self, hist, pool, names=None, fail_rate=0.0, seed=1):
         self.hist = {c: b for c, b in hist.items() if b}
         self.keys = {c: [b["t"] for b in bars] for c, bars in self.hist.items()}
         self.pool = [c for c in pool if c in self.hist]
         self.names = names or {}
-        pk = self.keys[COIN_PROXY]
-        self.clock = _pk(pk[min(100, len(pk) - 1)]) + timedelta(minutes=COIN_BAR)
-        self.end = _pk(pk[-1]) + timedelta(minutes=COIN_BAR)
+        self.fail_rate = fail_rate
+        self.rng = random.Random(seed)
+        pk = self.keys[PROXY]
+        self.clock = _pk(pk[min(100, len(pk) - 1)]) + timedelta(minutes=BAR)
+        self.end = _pk(pk[-1]) + timedelta(minutes=BAR)
 
     def now(self):
         return self.clock
@@ -347,10 +689,12 @@ class CoinHistData:
         ks = self.keys.get(code)
         if not ks:
             return []
-        i = bisect.bisect_right(ks, _tk(self.clock - timedelta(minutes=COIN_BAR)))
+        i = bisect.bisect_right(ks, _tk(self.clock - timedelta(minutes=BAR)))
         return self.hist[code][max(0, i - n):i]
 
     def bars(self, code):
+        if self.fail_rate and self.rng.random() < self.fail_rate:
+            return None
         return self._view(code)
 
     def universe(self, size):
@@ -363,7 +707,7 @@ class CoinHistData:
         return [c for _, c in scored[:size]]
 
     def sleep(self):
-        self.clock += timedelta(minutes=COIN_BAR)
+        self.clock += timedelta(minutes=BAR)
 
     def finished(self):
         return self.clock > self.end
@@ -372,7 +716,43 @@ class CoinHistData:
         return "%s(%s)" % (self.names.get(code, code), code.replace("KRW-", ""))
 
 
-def coin_compute_features(bars, mbars):
+def coin_sim_hist(days, n_sym=40, seed=7):
+    rng = random.Random(seed)
+    syms = ["KRW-SIM%02d" % i for i in range(n_sym)]
+    allc = syms + [PROXY]
+    st = {s: {"p": rng.choice([0.5, 150, 3000, 900000, 140000000]) * rng.uniform(0.8, 1.2),
+              "num": 0.0, "den": 0.0, "pr": 0.0, "surge": 0} for s in allc}
+    hist = {s: [] for s in allc}
+    t = datetime(2026, 10, 1, 0, 0, tzinfo=KST)
+    mk = 0.0
+    for _ in range(days * 1440 // BAR + 120):
+        mk = mk * 0.3 + rng.gauss(0, 0.004)
+        k = _tk(t)
+        for s in allc:
+            x = st[s]
+            if s != PROXY and rng.random() < 0.01:
+                x["surge"] = rng.randint(2, 8)
+            surge = x["surge"] > 0
+            x["surge"] = max(0, x["surge"] - 1)
+            p = x["p"]
+            vw = x["num"] / x["den"] if x["den"] else p
+            dev = (p - vw) / vw
+            beta = 0.0 if s == PROXY else 1.0
+            r = (-0.04 * dev + 0.10 * x["pr"] + beta * mk + (0.004 if surge and x["pr"] > 0 else 0)
+                 + rng.gauss(0, 0.007 * (1.6 if surge else 1)))
+            o, c = p, max(1e-6, p * (1 + r))
+            h = max(o, c) * (1 + abs(rng.gauss(0, 0.003)))
+            l = min(o, c) * (1 - abs(rng.gauss(0, 0.003)))
+            v = max(1.0, rng.lognormvariate(10, 0.5) * (4 if surge else 1))
+            x["num"] = x["num"] * 0.98 + (h + l + c) / 3 * v
+            x["den"] = x["den"] * 0.98 + v
+            x["pr"], x["p"] = r, c
+            hist[s].append({"t": k, "o": o, "h": h, "l": l, "c": c, "v": v})
+        t += timedelta(minutes=BAR)
+    return hist, syms, {s: "가상" + s[7:] for s in syms}
+
+
+def coin_features(bars, mbars):
     if len(bars) < 100:
         return None
     c = [b["c"] for b in bars]
@@ -385,32 +765,21 @@ def coin_compute_features(bars, mbars):
     diffs = [c[i] - c[i - 1] for i in range(len(c) - 14, len(c))]
     gain = sum(d for d in diffs if d > 0) / 14
     loss = -sum(d for d in diffs if d < 0) / 14
-    rsi = 50.0 if (gain == 0 and loss == 0) else (100.0 if loss == 0 else 100 - 100 / (1 + gain / loss))
-
+    rsi = 50.0 if gain == 0 and loss == 0 else (100.0 if loss == 0 else 100 - 100 / (1 + gain / loss))
     day = bars[-96:]
     num = sum((b["h"] + b["l"] + b["c"]) / 3 * b["v"] for b in day)
     den = sum(b["v"] for b in day)
     vwap = num / den if den else last
-    vdev = (last / vwap - 1) * 100
-
     w = c[-20:]
     m20 = sum(w) / 20
     sd = math.sqrt(sum((x - m20) ** 2 for x in w) / 20) or 1e-12
-    z20 = (last - m20) / sd
-
     base = sum(v[-36:-4]) / 32
-    volr = (sum(v[-4:]) / 4) / base if base else 1.0
-
     trs = []
     for i in range(len(bars) - 14, len(bars)):
         b, pc = bars[i], bars[i - 1]["c"]
         trs.append(max(b["h"] - b["l"], abs(b["h"] - pc), abs(b["l"] - pc)) / pc * 100)
-    atr = sum(trs) / len(trs)
-
     dh = max(b["h"] for b in day)
     dl = min(b["l"] for b in day)
-    pos24 = (last - dl) / (dh - dl) if dh > dl else 0.5
-
     streak = 0
     for i in range(len(c) - 1, 0, -1):
         d = c[i] - c[i - 1]
@@ -420,17 +789,17 @@ def coin_compute_features(bars, mbars):
             streak -= 1
         else:
             break
-
     mret = 0.0
     if mbars and len(mbars) > 16:
         mret = (mbars[-1]["c"] / mbars[-17]["c"] - 1) * 100
-
     return {"t": bars[-1]["t"], "c": last, "ret4h": ret(16), "ret24h": ret(96), "rsi": rsi,
-            "vwap": vwap, "vdev": vdev, "z20": z20, "volr": volr, "atr": atr, "pos24": pos24,
-            "streak": streak, "mret": mret, "bucket": coin_bucket(bars[-1]["t"])}
+            "vwap": vwap, "vdev": (last / vwap - 1) * 100, "z20": (last - m20) / sd,
+            "volr": (sum(v[-4:]) / 4) / base if base else 1.0, "atr": sum(trs) / len(trs),
+            "pos24": (last - dl) / (dh - dl) if dh > dl else 0.5, "streak": streak, "mret": mret,
+            "bucket": coin_bucket(bars[-1]["t"]), "turn": bars[-1]["c"] > bars[-1]["o"]}
 
 
-COIN_TAG_DESC = {
+COIN_TAGS = {
     "RSI과매도": "RSI가 25 아래로 과하게 팔린 상태", "RSI약세": "RSI 35 아래, 매도세 우위",
     "RSI과열": "RSI가 75 위로 과하게 오른 상태", "RSI강세": "RSI 65 위, 매수세 우위",
     "VWAP하단이탈": "24시간 평균 거래가격보다 4% 넘게 아래", "VWAP상단이탈": "24시간 평균 거래가격보다 4% 넘게 위",
@@ -439,14 +808,13 @@ COIN_TAG_DESC = {
     "거래량증가": "최근 1시간 거래량이 평소의 1.8배 이상", "거래량감소": "거래량이 평소의 절반 아래로 식음",
     "4시간급등": "4시간 동안 4% 넘게 상승", "4시간급락": "4시간 동안 4% 넘게 하락",
     "하루강세": "24시간 동안 8% 넘게 상승", "하루급등": "24시간 동안 20% 넘게 급등 — 과열 주의",
-    "하루약세": "24시간 동안 8% 넘게 하락", "고가권": "24시간 범위의 최고가 부근",
-    "저가권": "24시간 범위의 최저가 부근", "시장상승": "비트코인이 4시간 동안 1% 넘게 상승",
-    "시장하락": "비트코인이 4시간 동안 1% 넘게 하락", "시장보합": "비트코인 흐름은 잠잠",
-    "연속양봉": "15분봉 4개 이상 연속 상승", "연속음봉": "15분봉 4개 이상 연속 하락",
+    "하루약세": "24시간 동안 8% 넘게 하락", "고가권": "24시간 범위의 최고가 부근", "저가권": "24시간 범위의 최저가 부근",
+    "시장상승": "비트코인이 4시간 동안 1% 넘게 상승", "시장하락": "비트코인이 4시간 동안 1% 넘게 하락",
+    "시장보합": "비트코인 흐름은 잠잠", "연속양봉": "15분봉 4개 이상 연속 상승", "연속음봉": "15분봉 4개 이상 연속 하락",
 }
 
 
-def coin_make_tags(f):
+def coin_tags(f):
     t = []
     r = f["rsi"]
     if r < 25: t.append("RSI과매도")
@@ -477,21 +845,34 @@ def coin_make_tags(f):
     return sorted(t)
 
 
-def coin_patterns_of(tags):
-    out = []
-    for k in range(1, COIN_CFG["MAX_TAGS_IN_PATTERN"] + 1):
-        for combo in itertools.combinations(tags, k):
-            out.append("+".join(combo))
-    return out
+COIN_MR_DEFAULT = {"rsi": 32, "vdev": -5.0, "z": -2.2, "btc": -99.0, "volr": 0.0, "turn": 0}
+COIN_MR_GRID = {"rsi": [32, 28, 25], "z": [-2.2, -2.6, -3.0], "vdev": [-5.0, -7.0, -10.0],
+                "btc": [-99.0, -1.0, -0.3], "volr": [0.0, 2.0], "turn": [0, 1]}
 
 
-def coin_rule_candidates(f):
+def coin_mr_ok(f, p):
+    return ((f["z20"] <= p["z"] or f["vdev"] <= p["vdev"]) and f["rsi"] <= p["rsi"]
+            and f["mret"] > p["btc"] and f["volr"] >= p["volr"] and (not p["turn"] or f["turn"]))
+
+
+def coin_mr_desc(p):
+    parts = ["RSI ≤ %g" % p["rsi"], "(Z ≤ %g 또는 평균가 대비 ≤ %g%%)" % (p["z"], p["vdev"])]
+    if p["btc"] > -50:
+        parts.append("비트코인 4시간 > %+g%%" % p["btc"])
+    if p["volr"] > 0:
+        parts.append("거래량 ≥ %g배" % p["volr"])
+    if p["turn"]:
+        parts.append("직전 봉 양봉")
+    return " · ".join(parts)
+
+
+def coin_rules(f, mr):
     out = []
     if f["volr"] >= 1.8 and f["ret4h"] >= 3 and f["vdev"] > 0 and f["mret"] > -1:
         out.append(("모멘텀", "L"))
     if f["volr"] >= 1.8 and f["ret4h"] <= -3 and f["vdev"] < 0 and f["mret"] < 1:
         out.append(("모멘텀", "S"))
-    if (f["z20"] <= -2.2 or f["vdev"] <= -5) and f["rsi"] <= 32:
+    if coin_mr_ok(f, mr):
         out.append(("평균회귀", "L"))
     if (f["z20"] >= 2.2 or f["vdev"] >= 5) and f["rsi"] >= 70:
         out.append(("평균회귀", "S"))
@@ -502,124 +883,55 @@ def coin_rule_candidates(f):
     return out
 
 
-class CoinBot:
-    def __init__(self, data, db_path, send_fn):
-        self.key = "COIN"
-        self.label = "코인"
-        self.flag = "🪙"
-        self.data = data
-        self.send_raw = send_fn
+def coin_levels(f):
+    s = min(CC["STOP_MAX_PCT"], max(CC["STOP_MIN_PCT"], CC["STOP_ATR_MULT"] * f["atr"]))
+    return s, s * CC["RR"]
+
+
+class CoinBot(LearnerBase):
+    key, label, flag = "COIN", "코인", "🪙"
+    tag_desc = COIN_TAGS
+
+    def __init__(self, data, db_path, send, simulate=False):
+        self.c = CC
+        self.cost = CC["COST"]
+        self.data = self.live = data
+        self.send_raw = send
+        self.simulate = simulate
         self.learn_only = False
         self.quiet = False
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(db_path, check_same_thread=False)
-        self.db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
-        self.db.execute("""CREATE TABLE IF NOT EXISTS signals (
+        self._open_db(db_path, """CREATE TABLE IF NOT EXISTS signals (
             id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT, t TEXT, code TEXT, name TEXT,
             dir TEXT, strat TEXT, mode TEXT, entry REAL, stop REAL, target REAL, prob REAL,
-            pattern TEXT, result TEXT, ret REAL, how TEXT, cause TEXT, grade TEXT)""")
+            pattern TEXT, result TEXT, ret REAL, how TEXT, cause TEXT)""")
         try:
             self.db.execute("ALTER TABLE signals ADD COLUMN grade TEXT")
+            self.db.commit()
         except sqlite3.OperationalError:
             pass
-        self.db.commit()
-        self.pat = BetaStats(self._load("pat"))
-        self.strat = BetaStats(self._load("strat"))
-        self.cell = BetaStats(self._load("cell"))
-        self.calib = BetaStats(self._load("calib"))
-        self.state = self._load("state") or {}
         rt = self._load("runtime") or {}
         self.pending = rt.get("pending", [])
         self.day = rt.get("day") or self.state.get("_day")
         self.sent_today = rt.get("sent_today", 0)
         self.last_sent = {k: datetime.fromisoformat(v) for k, v in rt.get("last_sent", {}).items()}
         self.paused = rt.get("paused", False)
+        self.mr = dict(COIN_MR_DEFAULT)
+        self.mr.update(self.state.get("mr") or {})
         self.universe, self.uni_time = [], None
         self.last_obs, self.last_shadow = {}, {}
         self.mbars = []
         self.last_save = time.time()
+        self.busy = False
 
-    def tg(self, text):
-        if not self.quiet:
-            self.send_raw("🪙 코인 | " + text)
-
-    def _load(self, k):
-        row = self.db.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
-        return json.loads(row[0]) if row else None
+    def mr_text(self):
+        return coin_mr_desc(self.mr)
 
     def save(self):
         with self.lock:
-            rt = {"pending": self.pending, "day": self.day, "sent_today": self.sent_today,
-                  "last_sent": {k: v.isoformat() for k, v in self.last_sent.items()}, "paused": self.paused}
-            for k, obj in (("pat", self.pat.d), ("strat", self.strat.d), ("cell", self.cell.d),
-                           ("calib", self.calib.d), ("state", self.state), ("runtime", rt)):
-                self.db.execute("REPLACE INTO kv VALUES (?,?)", (k, json.dumps(obj, ensure_ascii=False)))
-            self.db.commit()
+            self._save_kv({"pending": self.pending, "day": self.day, "sent_today": self.sent_today,
+                           "last_sent": {k: v.isoformat() for k, v in self.last_sent.items()}, "paused": self.paused})
             self.last_save = time.time()
-
-    @staticmethod
-    def levels(f):
-        s = min(COIN_CFG["STOP_MAX_PCT"], max(COIN_CFG["STOP_MIN_PCT"], COIN_CFG["STOP_ATR_MULT"] * f["atr"]))
-        return s, s * COIN_CFG["RR"]
-
-    def calibrate(self, p, sid):
-        b = "%s|b%02d" % (sid, min(19, int(p * 20)))
-        if self.calib.n(b) < 5:
-            return p
-        r = self.calib.d[b]
-        return (r[0] + p * 15.0) / (r[0] + r[1] + 15.0)
-
-    def strat_mode(self, sid):
-        n = self.strat.n(sid + "|정")
-        rn, rf = self.strat.avg_ret(sid + "|정"), self.strat.avg_ret(sid + "|역")
-        mode = "역" if (not sid.startswith("패턴") and n >= COIN_CFG["STRAT_MIN_N"]
-                       and rf > rn + COIN_CFG["FLIP_MARGIN"] and rf > 0) else "정"
-        best = rf if mode == "역" else rn
-        killed = n >= COIN_CFG["STRAT_KILL_N"] and best < 0
-        return mode, (not killed), n
-
-    def update_states(self):
-        for sid in SIDS:
-            mode, active, n = self.strat_mode(sid)
-            new = "폐기" if not active else ("역신호" if mode == "역" else "정상")
-            old = self.state.get(sid)
-            if old != new:
-                self.state[sid] = new
-                if old is not None and n >= COIN_CFG["STRAT_MIN_N"] and not self.learn_only:
-                    self.tg("⚙️ 전략 상태 변경: %s  %s → %s (정방향 평균 %+.2f%% · 역방향 %+.2f%% · 표본 %d)"
-                            % (sid, old, new, self.strat.avg_ret(sid + "|정"), self.strat.avg_ret(sid + "|역"), n))
-
-    def cell_blocked(self, sid, mode, bkt, be):
-        key = "%s|%s|%s" % (sid, mode, bkt)
-        return self.cell.n(key) >= COIN_CFG["BLOCK_MIN_N"] and self.cell.mean(key) < be - COIN_CFG["BLOCK_MARGIN"]
-
-    def pat_rate(self, key, d):
-        base = self.pat.mean("_전체|" + d)
-        r = self.pat.d.get(key)
-        if not r:
-            return base
-        k = COIN_CFG["PAT_SHRINK"]
-        return (r[0] + base * k) / (r[0] + r[1] + k)
-
-    def pattern_evidence(self, tags, d, min_n=None):
-        min_n = min_n or COIN_CFG["MIN_SAMPLES"]
-        best, best_s = None, -1
-        by_k = {}
-        for p in coin_patterns_of(tags):
-            key = p + "|" + d
-            n = self.pat.n(key)
-            if n < min_n:
-                continue
-            k = p.count("+") + 1
-            w, sp = by_k.get(k, (0.0, 0.0))
-            by_k[k] = (w + n, sp + self.pat_rate(key, d) * n)
-            s = self.pat.sample(key)
-            if s > best_s:
-                best, best_s = p, s
-        if not by_k:
-            return None, None
-        w, sp = by_k[max(by_k)]
-        return sp / w, best
 
     def new_day(self, day):
         prev = self.day
@@ -628,28 +940,26 @@ class CoinBot:
                 self.tg("📮 일일 리포트 (%s)\n%s\n\n%s" % (prev, self.cmd_today(), self.cmd_stats()))
             gap = max(1, (datetime.strptime(day, "%Y-%m-%d") - datetime.strptime(prev, "%Y-%m-%d")).days)
             for st in (self.pat, self.strat, self.cell, self.calib):
-                st.decay(COIN_CFG["DAILY_DECAY"] ** gap)
-            self.pat.prune(min_n=1.2)
+                st.decay(CC["DAILY_DECAY"] ** gap)
         self.day = day
         self.state["_day"] = day
         self.sent_today = 0
-        if not self.learn_only:
+        if not self.learn_only and not self.simulate:
             self.save()
 
     def process_pending(self, bars_by, now_key):
-        keep = []
-        C = COIN_CFG["COST"]
+        keep, C = [], CC["COST"]
         for rec in self.pending:
             bars = bars_by.get(rec["code"])
             expired = now_key > add_min(rec["end"], 360)
             if not bars:
-                if not expired:
-                    keep.append(rec)
-                else:
+                if expired:
                     self.drop(rec)
+                else:
+                    keep.append(rec)
                 continue
             chk = rec.get("chk", rec["t0"])
-            if bars[0]["t"] > add_min(chk, COIN_BAR):
+            if bars[0]["t"] > add_min(chk, BAR):
                 self.drop(rec)
                 continue
             new = []
@@ -658,7 +968,7 @@ class CoinBot:
                     break
                 new.append(b)
             new.reverse()
-            last_key = add_min(rec["end"], -COIN_BAR)
+            last_key = add_min(rec["end"], -BAR)
             E, S, T = rec["E"], rec["S"], rec["T"]
             for b in new:
                 if b["t"] > last_key:
@@ -694,37 +1004,19 @@ class CoinBot:
 
     def drop(self, rec):
         if rec["kind"] == "sent" and not rec.get("closed"):
-            self.db.execute("UPDATE signals SET result=?, how=? WHERE id=?", ("무효", "데이터 누락", rec["id"]))
+            self.db.execute("UPDATE signals SET result='무효', how='데이터 누락' WHERE id=?", (rec["id"],))
             self.db.commit()
-
-    def learn(self, rec):
-        res = rec["res"]
-        if rec["kind"] == "obs":
-            for d in ("L", "S"):
-                w, r = res[d][0], res[d][1]
-                self.pat.add("_전체|" + d, w, r)
-                for p in coin_patterns_of(rec["tags"]):
-                    self.pat.add(p + "|" + d, w, r)
-        elif rec["kind"] == "shadow":
-            sid, d0, b = rec["sid"], rec["d0"], rec["bucket"]
-            a, o = res[d0], res[opp(d0)]
-            self.strat.add(sid + "|정", a[0], a[1])
-            self.strat.add(sid + "|역", o[0], o[1])
-            self.cell.add("%s|정|%s" % (sid, b), a[0], a[1])
-            self.cell.add("%s|역|%s" % (sid, b), o[0], o[1])
-            e = res[rec["deff"]]
-            self.calib.add("%s|b%02d" % (sid, min(19, int(rec["praw"] * 20))), e[0], e[1])
 
     def close_sent(self, rec, bars):
         rec["closed"] = True
-        w, r, how, hit = rec["res"][rec["dir"]]
+        w, r, how, hit = rec["res"][rec["dir"]][:4]
         cause = "" if w else self.loss_cause(rec, bars)
         self.db.execute("UPDATE signals SET result=?, ret=?, how=?, cause=? WHERE id=?",
                         ("적중" if w else "실패", round(r, 2), how, cause, rec["id"]))
         self.db.commit()
         mins = (_pk(hit) - _pk(rec["t0"])).total_seconds() / 60
         txt = "%s 결과: %s %s신호 → %s %+.2f%% (%s, %s 만에)" % (
-            "✅" if w else "❌", rec["name"], DN[rec["dir"]], "적중" if w else "실패", r, how, coin_dur(mins))
+            "✅" if w else "❌", rec["name"], DN[rec["dir"]], "적중" if w else "실패", r, how, dur(mins))
         if cause:
             txt += "\n원인 추정: " + cause
         self.tg(txt)
@@ -735,9 +1027,9 @@ class CoinBot:
         end = rec["end"]
         mb = [b for b in self.mbars if rec["t0"] < b["t"] < end]
         if mb and rec.get("m0"):
-            mmove = (mb[-1]["c"] / rec["m0"] - 1) * 100
-            if mmove * sign < -1.5:
-                causes.append("비트코인이 반대로 움직임(%+.1f%%)" % mmove)
+            mm = (mb[-1]["c"] / rec["m0"] - 1) * 100
+            if mm * sign < -1.5:
+                causes.append("비트코인이 반대로 움직임(%+.1f%%)" % mm)
         after = [b for b in bars if rec["t0"] < b["t"] < end]
         if after:
             if rec.get("v0") and sum(b["v"] for b in after) / len(after) < rec["v0"] * 0.5:
@@ -749,154 +1041,87 @@ class CoinBot:
             causes.append("24시간 안에 방향이 안 나옴")
         return " · ".join(causes) or "추세 반전"
 
-    def explain(self, tags, d):
-        base = self.pat.mean("_전체|" + d)
-        pro, con = [], []
-        for t in tags:
-            key = t + "|" + d
-            if t not in COIN_TAG_DESC or self.pat.n(key) < COIN_CFG["MIN_SAMPLES"]:
-                continue
-            lift = (self.pat.mean(key) - base) * 100
-            if lift >= 4:
-                pro.append((lift, "%s (평소보다 적중 %+.0f%%p)" % (COIN_TAG_DESC[t], lift)))
-            elif lift <= -4:
-                con.append((lift, "%s (평소보다 적중 %+.0f%%p)" % (COIN_TAG_DESC[t], lift)))
-        pro.sort(reverse=True)
-        con.sort()
-        return [x for _, x in pro[:3]], [x for _, x in con[:2]]
-
     def signal_message(self, c):
         f, d = c["f"], c["dir"]
-        E = coin_round_price(f["c"])
-        if d == "L":
-            stop, tgt = coin_round_price(E * (1 - c["S"] / 100), "down"), coin_round_price(E * (1 + c["T"] / 100), "up")
-            head = "📈 [매수 신호]" if c["grade"] == "강" else "📈 [매수 신호 · 약]"
-            cap = coin_round_price(E * (1 + COIN_CFG["ENTRY_SLIP_PCT"] / 100), "down")
-            entry_rule = "%s 이하일 때만" % coin_fmt(cap)
-        else:
-            stop, tgt = coin_round_price(E * (1 + c["S"] / 100), "up"), coin_round_price(E * (1 - c["T"] / 100), "down")
-            head = "📉 [하락 신호] (보유 시 매도 · 신규 매수 금지)"
-            entry_rule = "보유 중이면 지금 정리"
-        valid_until = (_pk(f["t"]) + timedelta(minutes=COIN_BAR + COIN_CFG["ENTRY_VALID_MIN"])).strftime("%H:%M")
+        E = coin_round(f["c"])
+        stop, tgt = coin_round(E * (1 - c["S"] / 100), "down"), coin_round(E * (1 + c["T"] / 100), "up")
+        cap = coin_round(E * (1 + CC["ENTRY_SLIP_PCT"] / 100), "down")
+        valid = (_pk(f["t"]) + timedelta(minutes=BAR + CC["ENTRY_VALID_MIN"])).strftime("%H:%M")
         pro, con = self.explain(c["tags"], d)
-        sg, tg = ("-", "+") if d == "L" else ("+", "-")
-        strat_txt = "정방향" if c["mode"] == "정" else "역신호 — '%s' 조건이 계속 반대로 가서 뒤집음" % c["sid"]
         lines = [
-            "%s %s" % (head, c["name"]),
-            "진입 %s | 손절 %s(%s%.1f%%) | 목표 %s(%s%.1f%%)" % (coin_fmt(E), coin_fmt(stop), sg, c["S"], coin_fmt(tgt), tg, c["T"]),
-            "⏱ 진입 조건: %s · %s까지만 · 최대 보유 %d시간" % (entry_rule, valid_until, COIN_CFG["HORIZON_MIN"] // 60),
-            "예상 적중률 %.0f%% (손익분기 %.0f%%)%s" % (c["p"] * 100, c["be"] * 100,
-                                                  "" if c["grade"] == "강" else " — 여유가 적은 약한 신호, 비중 작게"),
-            "전략: %s · %s" % (c["strat"], strat_txt),
+            "📈 [매수 신호%s] %s" % ("" if c["grade"] == "강" else " · 약", c["name"]),
+            "진입 %s | 손절 %s(-%.1f%%) | 목표 %s(+%.1f%%)" % (coin_fmt(E), coin_fmt(stop), c["S"], coin_fmt(tgt), c["T"]),
+            "⏱ 진입 조건: %s 이하일 때만 · %s까지만 · 최대 보유 %d시간" % (coin_fmt(cap), valid, CC["HORIZON_MIN"] // 60),
+            "예상 적중률 %.0f%% (손익분기 %.0f%%) · 예상 평균 %+.1f%%%s" % (
+                c["p"] * 100, c["be"] * 100, c["er"], "" if c["grade"] == "강" else " — 약한 신호, 비중 작게"),
+            "전략: %s · %s" % (c["strat"], "정방향" if c["mode"] == "정" else "역신호 — '%s' 조건이 계속 반대로 가서 뒤집음" % c["sid"]),
         ]
         if c["strat"] == "평균회귀" and c["mode"] == "정":
-            lines.append("🔄 평균회귀: 평균에서 아래로 과하게 벗어나 되돌림 예상 (VWAP %+.1f%%, Z %+.1f)"
-                         % (f["vdev"], f["z20"]))
+            lines.append("🔄 과매도 반등: 평균가 대비 %+.1f%%, Z %+.1f" % (f["vdev"], f["z20"]))
         lines += ["✅ 유리: " + p for p in pro]
         lines += ["⚠️ 불리: " + x for x in con]
         if c.get("pattern"):
             key = c["pattern"] + "|" + d
             lines.append("🔎 근거 패턴: %s (표본 %d, 보정 적중 %.0f%%)" % (c["pattern"], self.pat.n(key), self.pat_rate(key, d) * 100))
-        if d == "L":
-            lines.append("💡 매수 후 업비트에 목표가 지정가 매도를 걸어 두세요.")
+        lines.append("💡 매수 후 업비트에 목표가 지정가 매도를 걸어 두세요.")
         lines.append("※ 정보 제공용 신호예요. 매매 판단과 책임은 본인에게 있어요.")
         return "\n".join(lines), E, stop, tgt
-
-    def scan(self):
-        now = self.data.now()
-        day = now.strftime("%Y-%m-%d")
-        with self.lock:
-            if self.day != day:
-                self.new_day(day)
-            if not self.uni_time or (now - self.uni_time).total_seconds() >= COIN_CFG["UNIVERSE_REFRESH_MIN"] * 60:
-                u = self.data.universe(COIN_CFG["UNIVERSE_SIZE"])
-                if u:
-                    self.universe, self.uni_time = u, now
-            codes = set(self.universe) | {r["code"] for r in self.pending} | {COIN_PROXY}
-            bars_by = {c: self.data.bars(c) for c in codes}
-            self.mbars = bars_by.get(COIN_PROXY) or self.mbars
-            now_key = _tk(now)
-            self.process_pending(bars_by, now_key)
-            stale = _tk(floor_bar(now) - timedelta(minutes=COIN_BAR * 3))
-            for code in self.universe:
-                bars = bars_by.get(code)
-                if not bars or bars[-1]["t"] < stale:
-                    continue
-                self.scan_symbol(code, bars, now)
-            self.update_states()
-            if not self.learn_only and time.time() - self.last_save > 300:
-                self.save()
-            return "코인 스캔 완료 (%d종목)" % len(self.universe)
 
     @staticmethod
     def _mins_since(store, key, now):
         last = store.get(key)
         return 1e9 if last is None else (now - last).total_seconds() / 60
 
+    def scan(self):
+        with self.lock:
+            now = self.data.now()
+            day = now.strftime("%Y-%m-%d")
+            if self.day != day:
+                self.new_day(day)
+            if not self.uni_time or (now - self.uni_time).total_seconds() >= CC["UNIVERSE_REFRESH_MIN"] * 60:
+                u = self.data.universe(CC["UNIVERSE_SIZE"])
+                if u:
+                    self.universe, self.uni_time = u, now
+            codes = set(self.universe) | {r["code"] for r in self.pending} | {PROXY}
+            bars_by = {c: self.data.bars(c) for c in codes}
+            self.mbars = bars_by.get(PROXY) or self.mbars
+            self.process_pending(bars_by, _tk(now))
+            stale = _tk(floor_bar(now) - timedelta(minutes=BAR * 3))
+            for code in self.universe:
+                bars = bars_by.get(code)
+                if bars and bars[-1]["t"] >= stale:
+                    self.scan_symbol(code, bars, now)
+            self.update_states()
+            if not self.learn_only and not self.simulate and time.time() - self.last_save > 300:
+                self.save()
+
     def scan_symbol(self, code, bars, now):
-        f = coin_compute_features(bars, self.mbars)
+        f = coin_features(bars, self.mbars)
         if not f:
             return
-        tags = coin_make_tags(f)
-        S, T = self.levels(f)
-        be = coin_breakeven(S, T)
-        base = {"code": code, "t0": f["t"], "end": add_min(f["t"], COIN_CFG["HORIZON_MIN"]), "chk": f["t"],
+        tags = coin_tags(f)
+        S, T = coin_levels(f)
+        base = {"code": code, "t0": f["t"], "end": add_min(f["t"], CC["HORIZON_MIN"]), "chk": f["t"],
                 "E": f["c"], "S": S, "T": T, "res": {},
-                "m0": self.mbars[-1]["c"] if self.mbars else None,
-                "v0": sum(b["v"] for b in bars[-4:]) / 4}
-        every = COIN_CFG["OBS_EVERY_MIN"]
-
+                "m0": self.mbars[-1]["c"] if self.mbars else None, "v0": sum(b["v"] for b in bars[-4:]) / 4}
+        every = CC["OBS_EVERY_MIN"]
         if self._mins_since(self.last_obs, code, now) >= every:
             self.last_obs[code] = now
             self.pending.append(dict(base, kind="obs", tags=tags, dirs=["L", "S"]))
 
-        cands = list(coin_rule_candidates(f))
-        for d in (("L", "S") if COIN_CFG["SEND_SHORT"] else ("L",)):
-            _, bp = self.pattern_evidence(tags, d, COIN_CFG["PAT_STRAT_MIN_N"])
-            if bp and self.pat_rate(bp + "|" + d, d) >= be + COIN_CFG["EDGE"]:
-                cands.append(("패턴", d))
+        def shadow_ok(sid):
+            k = code + "|" + sid
+            if self._mins_since(self.last_shadow, k, now) >= every:
+                self.last_shadow[k] = now
+                return True
+            return False
 
-        best = None
-        for s, d0 in cands:
-            sid = "%s·%s" % (s, DN[d0])
-            mode, active, n = self.strat_mode(sid)
-            deff = opp(d0) if mode == "역" else d0
-            mkey = sid + ("|역" if mode == "역" else "|정")
-            p_pat, bp = self.pattern_evidence(tags, deff, COIN_CFG["PAT_STRAT_MIN_N"] if s == "패턴" else None)
-            p_strat = self.strat.mean(mkey)
-            if s == "패턴" and bp:
-                p_raw = self.pat_rate(bp + "|" + deff, deff)
-            elif p_pat is not None:
-                p_raw = 0.5 * p_strat + 0.5 * p_pat
-            else:
-                p_raw = p_strat
-            sk = code + "|" + sid
-            if self._mins_since(self.last_shadow, sk, now) >= every:
-                self.last_shadow[sk] = now
-                self.pending.append(dict(base, kind="shadow", sid=sid, d0=d0, deff=deff,
-                                         praw=p_raw, bucket=f["bucket"], dirs=["L", "S"]))
-            p = self.calibrate(p_raw, sid)
-            if not (active and n >= COIN_CFG["STRAT_MIN_N"]):
-                continue
-            if deff == "S" and not COIN_CFG["SEND_SHORT"]:
-                continue
-            if self.cell_blocked(sid, mode, f["bucket"], be) or p < be:
-                continue
-            grade = "강" if p >= be + COIN_CFG["EDGE"] else "약"
-            if grade == "약" and not COIN_CFG["SEND_WEAK"]:
-                continue
-            if s == "평균회귀" and p_pat is not None and p_pat < be:
-                continue
-            score = self.strat.sample(mkey) + (p - be) + (0.1 if grade == "강" else 0)
-            if not best or score > best["score"]:
-                best = {"score": score, "strat": s, "sid": sid, "mode": mode, "dir": deff, "p": p, "be": be,
-                        "pattern": bp, "S": S, "T": T, "f": f, "tags": tags, "code": code, "grade": grade,
-                        "name": self.data.name(code)}
-
-        if self.learn_only or not best or self.paused or self.sent_today >= COIN_CFG["MAX_SIGNALS_DAY"]:
+        best = self.decide(f, tags, coin_rules(f, self.mr), S, T, base, shadow_ok, self.data.name(code))
+        if self.learn_only or not best or self.paused or self.sent_today >= CC["MAX_SIGNALS_DAY"]:
             return
-        if self._mins_since(self.last_sent, code, now) < COIN_CFG["SYMBOL_COOLDOWN_MIN"]:
+        if self._mins_since(self.last_sent, code, now) < CC["SYMBOL_COOLDOWN_MIN"]:
             return
+        best["code"] = code
         self.send_signal(best, base, now)
 
     def send_signal(self, c, base, now):
@@ -911,49 +1136,144 @@ class CoinBot:
         self.last_sent[c["code"]] = now
         self.sent_today += 1
         self.tg(text)
-        self.save()
+        if not self.simulate:
+            self.save()
 
-    def warmup(self, force=False):
-        days = COIN_CFG["WARMUP_DAYS"]
-        if days <= 0 or (self.state.get("_warm") and not force):
+    # 사전 학습 · 조정
+    def download(self, days):
+        pool = self.live.universe(CC["WARMUP_POOL"])
+        return {c: self.live.history(c, days) for c in pool + [PROXY]}, pool
+
+    def warmup(self, hist=None, pool=None):
+        if CC["WARMUP_DAYS"] <= 0 or self.state.get("_warm"):
             return
-        live = self.data
-        log.info("[COIN] 사전 학습: 과거 %d일 15분봉 내려받는 중…", days)
-        pool = live.universe(COIN_CFG["WARMUP_POOL"])
-        hist = {c: live.history(c, days) for c in pool + [COIN_PROXY]}
-        if not hist.get(COIN_PROXY):
-            log.warning("[COIN] 사전 학습 데이터를 못 받아서 건너뜀")
+        if hist is None:
+            log.info("[코인] 사전 학습: 과거 %d일 내려받는 중…", CC["WARMUP_DAYS"])
+            hist, pool = self.download(CC["WARMUP_DAYS"])
+        if not hist.get(PROXY):
+            log.warning("[코인] 사전 학습 데이터를 못 받아서 건너뜀")
             return
-        replay = CoinHistData(hist, pool, names=live.names)
+        replay = CoinReplay(hist, pool, names=getattr(self.live, "names", {}))
+        span = (replay.end - replay.clock).days
         with self.lock:
-            sent_keep = [r for r in self.pending if r["kind"] == "sent"]
-            if force:
-                for st in (self.pat, self.strat, self.cell, self.calib):
-                    st.d.clear()
-                for sid in SIDS:
-                    self.state.pop(sid, None)
-            self.pending = []
-            self.last_obs.clear()
-            self.last_shadow.clear()
+            q0, day0, sent0 = self.quiet, self.day, self.sent_today
             self.data, self.learn_only, self.quiet = replay, True, True
             try:
                 while not replay.finished():
                     self.scan()
                     replay.sleep()
             finally:
-                self.data, self.learn_only, self.quiet = live, False, False
+                self.data, self.learn_only, self.quiet = self.live, False, q0
                 self.uni_time = None
-                # 모의고사 중 미청산된 가상 obs/shadow 찌꺼기 제거 (실전 통계 오염 방지)
-                self.pending = sent_keep
-                self.last_obs.clear()
-                self.last_shadow.clear()
-                self.day = datetime.now(KST).strftime("%Y-%m-%d")
-                self.state["_day"] = self.day
-                self.sent_today = 0
+                if day0 == self.day:            # 실전 날짜 그대로면 오늘 발송 수 유지
+                    self.sent_today = sent0
+                elif not self.simulate:         # 사전 학습 끝난 날짜를 오늘로 맞춰 이중 감쇠 방지
+                    self.day = self.state["_day"] = datetime.now(KST).strftime("%Y-%m-%d")
             self.state["_warm"] = datetime.now(KST).strftime("%Y-%m-%d")
             self.save()
-        self.tg("📚 과거 %d일 15분봉으로 사전 학습을 마쳤어요.\n\n%s" % (days, self.cmd_strategy()))
+        self.tg("📚 과거 %d일 15분봉으로 사전 학습을 마쳤어요.\n\n%s" % (span, self.cmd_strategy()))
 
+    def reset_learning(self):
+        with self.lock:
+            self.clear_stats()
+            self.state.pop("_warm", None)
+            self.last_obs, self.last_shadow = {}, {}
+
+    @staticmethod
+    def _tune_rows(hist, pool):
+        H, C = CC["HORIZON_MIN"] // BAR, CC["COST"]
+        btc = hist[PROXY]
+        bkeys = [b["t"] for b in btc]
+        rows = []
+        for code in pool:
+            bars = hist.get(code) or []
+            for i in range(100, len(bars) - H):
+                j = bisect.bisect_right(bkeys, bars[i]["t"])
+                f = coin_features(bars[max(0, i - 199):i + 1], btc[max(0, j - 17):j])
+                if not f or f["rsi"] > COIN_MR_GRID["rsi"][0] or (
+                        f["z20"] > COIN_MR_GRID["z"][0] and f["vdev"] > COIN_MR_GRID["vdev"][0]):
+                    continue
+                S, T = coin_levels(f)
+                cl, r = bars[i]["c"], None
+                for b in bars[i + 1:i + 1 + H]:
+                    if b["l"] <= cl * (1 - S / 100):
+                        r = -(S + C)
+                        break
+                    if b["h"] >= cl * (1 + T / 100):
+                        r = T - C
+                        break
+                if r is None:
+                    r = (bars[i + H]["c"] / cl - 1) * 100 - C
+                rows.append((code, bars[i]["t"], f, r))
+        rows.sort(key=lambda x: (x[0], x[1]))
+        return rows
+
+    @staticmethod
+    def _tune_eval(rows, p, split, val_end):
+        gap, last, tr, va = CC["OBS_EVERY_MIN"], {}, [], []
+        for code, t, f, r in rows:
+            if t > val_end or not coin_mr_ok(f, p):
+                continue
+            lt = last.get(code)
+            if lt and (_pk(t) - _pk(lt)).total_seconds() / 60 < gap:
+                continue
+            last[code] = t
+            (tr if t < split else va).append(r)
+
+        def st(x):
+            return (len(x), sum(x) / len(x) if x else 0.0, sum(1 for v in x if v > 0) / len(x) if x else 0.0)
+        return st(tr), st(va)
+
+    def tune(self, hist=None, pool=None):
+        tdays, vdays = CC["TUNE_TRAIN_DAYS"], CC["TUNE_VAL_DAYS"]
+        if hist is None:
+            log.info("[코인] 과매도 반등 조정: 과거 %d일 내려받는 중…", tdays + vdays + 1)
+            hist, pool = self.download(tdays + vdays + 1)
+        if not hist.get(PROXY):
+            return hist, pool
+        pool = [c for c in pool if hist.get(c)]
+        val_end = add_min(hist[PROXY][-1]["t"], -CC["HORIZON_MIN"])
+        split = add_min(val_end, -vdays * 1440)
+        rows = self._tune_rows(hist, pool)
+        res = []
+        for vals in itertools.product(*COIN_MR_GRID.values()):
+            p = dict(zip(COIN_MR_GRID.keys(), vals))
+            (nt, rt, wt), (nv, rv, wv) = self._tune_eval(rows, p, split, val_end)
+            res.append((rt, nt, wt, nv, rv, wv, p))
+        base = self._tune_eval(rows, COIN_MR_DEFAULT, split, val_end)
+        ranked = sorted([x for x in res if x[1] >= CC["TUNE_MIN_TRAIN"]], key=lambda x: -x[0])
+        chosen = next((x for x in ranked[:3] if x[3] >= CC["TUNE_MIN_VAL"] and x[4] > 0), None)
+        lines = ["🔧 과매도 반등(평균회귀·매수) 조건 조정", "학습 %d일 → 검증 %d일 (검증은 처음 보는 기간)" % (tdays, vdays),
+                 "기본 조건: 학습 %d건 %+.2f%% | 검증 %d건 %+.2f%%" % (base[0][0], base[0][1], base[1][0], base[1][1]),
+                 "학습 성적 상위:"]
+        for rt, nt, wt, nv, rv, wv, p in ranked[:3]:
+            lines.append("· %s\n   학습 %d건 적중 %.0f%% 평균 %+.2f%% | 검증 %d건 적중 %.0f%% 평균 %+.2f%%"
+                         % (coin_mr_desc(p), nt, wt * 100, rt, nv, wv * 100, rv))
+        self.mr = dict(chosen[6]) if chosen else dict(COIN_MR_DEFAULT)
+        lines.append(("✅ 채택: " + coin_mr_desc(self.mr)) if chosen else
+                     "⏸ 검증 기간에서도 플러스인 조건이 없어서 기본 조건을 유지해요.")
+        self.state["mr"] = dict(self.mr)
+        self.state["_tuned"] = datetime.now(KST).strftime("%Y-%m-%d")
+        self.save()
+        self.tg("\n".join(lines))
+        return hist, pool
+
+    def retune(self):
+        if self.busy:
+            return "이미 조정 중이에요."
+        self.busy = True
+        try:
+            hist, pool = self.tune()
+            if hist and hist.get(PROXY):
+                self.reset_learning()
+                self.warmup(hist, pool)
+        finally:
+            self.busy = False
+
+    def run_day(self, report=True):
+        return "코인은 15분마다 자동으로 분석해요."
+
+    # 명령어
     def cmd_stats(self):
         rows = self.db.execute("SELECT result, ret, strat, dir, cause, day, grade FROM signals "
                                "WHERE result IN ('적중','실패')").fetchall()
@@ -966,7 +1286,7 @@ class CoinBot:
             tot = sum(r[1] for r in rs)
             return "%d건 · 적중 %.0f%% · 평균 %+.2f%% · 누적 %+.1f%%" % (n, w / n * 100, tot / n, tot)
 
-        out = ["📊 발송 신호 성적 (비용 %.2f%% 반영)" % COIN_CFG["COST"], "전체: " + summ(rows)]
+        out = ["📊 발송 신호 성적 (비용 %.2f%% 반영)" % CC["COST"], "전체: " + summ(rows)]
         today = [r for r in rows if r[5] == self.day]
         if today:
             out.append("오늘: " + summ(today))
@@ -999,105 +1319,33 @@ class CoinBot:
             out.append("%s:%s %s %s(%s) %s" % (t[8:10], t[10:12], name, DN[d], s, st))
         return "\n".join(out)
 
-    def cmd_strategy(self):
-        out = ["🧠 전략 상태 (그림자 신호 · 평균 수익은 비용 반영)"]
-        for sid in SIDS:
-            n = self.strat.n(sid + "|정")
-            if n < 1:
-                continue
-            out.append("· %s [%s] 표본 %d | 정 %.0f%% (%+.2f%%) | 역 %.0f%% (%+.2f%%)" % (
-                sid, self.state.get(sid, "정상"), n, self.strat.mean(sid + "|정") * 100, self.strat.avg_ret(sid + "|정"),
-                self.strat.mean(sid + "|역") * 100, self.strat.avg_ret(sid + "|역")))
-        out.append("※ 매수로 이어지는 칸: '·매수 [정상]' 또는 '·하락 [역신호]'")
-        return "\n".join(out)
-
-    def cmd_flip(self):
-        out = ["🔁 역신호 현황 (평균 수익 기준)"]
-        for sid in SIDS:
-            if sid.startswith("패턴"):
-                continue
-            mode, _, n = self.strat_mode(sid)
-            gap = self.strat.avg_ret(sid + "|역") - self.strat.avg_ret(sid + "|정")
-            out.append("· %s: %s (역-정 %+.2f%%p, 표본 %d)" % (sid, "역신호" if mode == "역" else "정방향", gap, n))
-        return "\n".join(out)
-
-    def cmd_patterns(self):
-        mn = COIN_CFG["MIN_SAMPLES"]
-        items = sorted(((self.pat_rate(k, k.rsplit("|", 1)[1]), r[3], k, self.pat.avg_ret(k))
-                        for k, r in self.pat.d.items() if r[3] >= mn and not k.startswith("_") and k.endswith("|L")),
-                       reverse=True)
-        if not items:
-            return "아직 표본 %d개를 넘은 패턴이 없어요." % mn
-        out = ["🔎 매수 상위 패턴 (보정 적중률)"]
-        for m, n, key, ar in items[:8]:
-            out.append("· %s | 적중 %.0f%% · 평균 %+.2f%% · 표본 %d" % (key.rsplit("|", 1)[0], m * 100, ar, n))
-        return "\n".join(out)
-
-    def cmd_blocked(self):
-        be = coin_breakeven(COIN_CFG["STOP_MIN_PCT"], COIN_CFG["STOP_MIN_PCT"] * COIN_CFG["RR"])
-        out = []
-        for key, r in self.cell.d.items():
-            sid, mo, b = key.split("|")
-            if self.cell_blocked(sid, mo, b, be):
-                out.append("· %s / %s / %s — 적중 %.0f%% (표본 %d)" % (sid, "정방향" if mo == "정" else "역방향", b,
-                                                                  self.cell.mean(key) * 100, r[3]))
-        head = "🚫 차단된 칸 (손익분기 %.0f%% 기준)" % (be * 100)
-        return (head + "\n" + "\n".join(out)) if out else "차단된 칸이 없어요."
-
+    # 실행
     def run_loop(self):
         try:
-            self.warmup()
+            if not self.state.get("_tuned"):
+                self.retune()
+            else:
+                self.warmup()
         except Exception as e:
-            log.exception("[COIN] 사전 학습 오류(건너뜀): %s", e)
-            self.learn_only, self.quiet = False, False
+            log.exception("[코인] 조정·사전 학습 오류(건너뜀): %s", e)
+            self.data, self.learn_only, self.quiet = self.live, False, False
         while True:
             try:
                 self.scan()
+                last = self.state.get("_tuned")
+                if CC["RETUNE_DAYS"] and last and not self.busy and \
+                        (datetime.now(KST).date() - datetime.strptime(last, "%Y-%m-%d").date()).days >= CC["RETUNE_DAYS"]:
+                    threading.Thread(target=self.retune, daemon=True).start()
             except Exception as e:
-                log.exception("[COIN] 스캔 오류: %s", e)
+                log.exception("[코인] 스캔 오류: %s", e)
             now = datetime.now(KST)
-            nxt = floor_bar(now) + timedelta(minutes=COIN_BAR, seconds=10)
+            nxt = floor_bar(now) + timedelta(minutes=BAR, seconds=10)
             time.sleep(max(5, (nxt - now).total_seconds()))
 
 
 # ═════════════════════════════════════════════════════════════
-# PART 2. 주식 스윙 신호봇 엔진 (한국투자증권 국내·미국 일봉)
+# 🇰🇷🇺🇸 주식 (일봉 스윙)
 # ═════════════════════════════════════════════════════════════
-STK_CFG = {
-    "HOLD_DAYS": 7,
-    "STOP_MIN_PCT": 3.0,
-    "STOP_MAX_PCT": 5.0,
-    "STOP_ATR_MULT": 1.0,
-    "RR": 2.0,
-    "ENTRY_SLIP_PCT": 2.0,
-    "EDGE": 0.03,
-    "SEND_WEAK": 1,
-    "MIN_SAMPLES": 30,
-    "PAT_STRAT_MIN_N": 60,
-    "PAT_SHRINK": 30.0,
-    "STRAT_MIN_N": 30,
-    "STRAT_KILL_N": 60,
-    "FLIP_MARGIN": 0.5,
-    "BLOCK_MIN_N": 20,
-    "BLOCK_MARGIN": 0.05,
-    "MAX_TAGS_IN_PATTERN": 3,
-    "MAX_SIGNALS_DAY": 10,
-    "SYMBOL_COOLDOWN_DAYS": 7,
-    "SEND_SHORT": 0,
-    "DAILY_DECAY": 0.99,
-    "HISTORY_DAYS": 730,
-    "TUNE_VAL_DAYS": 120,
-    "TUNE_MIN_TRAIN": 60,
-    "TUNE_MIN_VAL": 25,
-    "RETUNE_DAYS": 30,
-    "KR_RANK_N": 30,
-    "UNIVERSE_SIZE": 60,
-}
-for _k, _v in list(STK_CFG.items()):
-    _env = os.getenv("STK_SET_" + _k)
-    if _env is not None:
-        STK_CFG[_k] = type(_v)(_env)
-
 DEFAULT_KR = {
     "005930": "삼성전자", "000660": "SK하이닉스", "373220": "LG에너지솔루션", "207940": "삼성바이오로직스",
     "005380": "현대차", "000270": "기아", "068270": "셀트리온", "005490": "POSCO홀딩스", "035420": "NAVER",
@@ -1134,13 +1382,8 @@ class Market:
         self.run_at = dtime(*map(int, run_at.split(":")))
         self.note = note
 
-    def step(self, p):
-        if self.key == "KR":
-            return kr_tick(p)
-        return 0.01 if p >= 1 else 0.0001
-
     def round_price(self, p, mode="near"):
-        st = self.step(p)
+        st = kr_tick(p) if self.key == "KR" else (0.01 if p >= 1 else 0.0001)
         f = {"down": math.floor, "up": math.ceil}.get(mode, round)
         return round(f(p / st) * st, 6)
 
@@ -1150,24 +1393,19 @@ class Market:
         return "$" + format(p, ",.2f" if p >= 1 else ",.4f")
 
 
-STK_MARKETS = {
+MARKETS = {
     "KR": Market("KR", "국내", "🇰🇷", "Asia/Seoul", "069500", 0.25, "15:45", "시장 지표=KODEX 200"),
-    "US": Market("US", "미국", "🇺🇸", "America/New_York", "NAS:QQQ", 0.30, "16:35", "시장 지표=QQQ(나스닥100), 정규장"),
+    "US": Market("US", "미국", "🇺🇸", "America/New_York", "NAS:QQQ", 0.30, "16:40", "시장 지표=QQQ(나스닥100), 정규장"),
 }
-
-
-def day_diff(a, b):
-    return (datetime.strptime(b, "%Y%m%d") - datetime.strptime(a, "%Y%m%d")).days
 
 
 class KISClient:
     REAL = "https://openapi.koreainvestment.com:9443"
     MOCK = "https://openapivts.koreainvestment.com:29443"
 
-    def __init__(self, key, secret, token_dir="."):
-        self.key = key
-        self.secret = secret
-        self.token_dir = token_dir
+    def __init__(self):
+        self.key = os.getenv("KIS_APP_KEY", "")
+        self.secret = os.getenv("KIS_APP_SECRET", "")
         self.mock = os.getenv("KIS_MOCK", "0") == "1"
         self.base = self.MOCK if self.mock else self.REAL
         self.min_gap = 0.55 if self.mock else 0.07
@@ -1179,8 +1417,7 @@ class KISClient:
     def _auth(self):
         if self.token and self.token_exp and datetime.now() < self.token_exp:
             return
-        fname = ".kis_token_mock.json" if self.mock else ".kis_token.json"
-        path = os.path.join(self.token_dir, fname)
+        path = dpath(".kis_token_mock.json" if self.mock else ".kis_token.json")
         try:
             with open(path) as f:
                 j = json.load(f)
@@ -1206,7 +1443,12 @@ class KISClient:
     def get(self, path, tr_id, params):
         with self.lock:
             for attempt in range(4):
-                self._auth()
+                try:
+                    self._auth()
+                except Exception as e:
+                    log.warning("KIS 인증 오류: %s", e)
+                    time.sleep(65)
+                    continue
                 wait = self.min_gap - (time.time() - self._last)
                 if wait > 0:
                     time.sleep(wait)
@@ -1215,8 +1457,7 @@ class KISClient:
                     r = requests.get(self.base + path, params=params, timeout=10, headers={
                         "content-type": "application/json; charset=utf-8",
                         "authorization": "Bearer " + self.token,
-                        "appkey": self.key, "appsecret": self.secret,
-                        "tr_id": tr_id, "custtype": "P"})
+                        "appkey": self.key, "appsecret": self.secret, "tr_id": tr_id, "custtype": "P"})
                     j = r.json()
                 except Exception as e:
                     log.warning("KIS 오류 %s: %s", path, e)
@@ -1235,13 +1476,9 @@ class KISClient:
         return None
 
 
-def _f(x):
-    return float(str(x).replace(",", "")) if x not in (None, "") else 0.0
-
-
 class KRData:
     def __init__(self, kis):
-        self.m = STK_MARKETS["KR"]
+        self.m = MARKETS["KR"]
         self.kis = kis
         env = os.getenv("KR_WATCHLIST")
         self.watch = [s.strip() for s in env.split(",") if s.strip()] if env else list(DEFAULT_KR)
@@ -1273,7 +1510,7 @@ class KRData:
             if code not in out:
                 out.append(code)
             n += 1
-            if n >= STK_CFG["KR_RANK_N"]:
+            if n >= SC["KR_RANK_N"]:
                 break
         return out
 
@@ -1283,8 +1520,7 @@ class KRData:
             "FID_INPUT_DATE_2": end, "FID_PERIOD_DIV_CODE": "D", "FID_ORG_ADJ_PRC": "0"})
         if j is None:
             return None
-        out = []
-        rows = j.get("output2") or []
+        out, rows = [], j.get("output2") or []
         for r in rows:
             try:
                 b = {"t": r["stck_bsop_date"], "o": _f(r["stck_oprc"]), "h": _f(r["stck_hgpr"]),
@@ -1299,9 +1535,7 @@ class KRData:
         return out
 
     def daily(self, code):
-        end = self.today()
-        start = (self.now() - timedelta(days=160)).strftime("%Y%m%d")
-        rows = self._page(code, start, end)
+        rows = self._page(code, (self.now() - timedelta(days=160)).strftime("%Y%m%d"), self.today())
         return sorted(rows, key=lambda b: b["t"]) if rows else None
 
     def history(self, code, days):
@@ -1326,7 +1560,7 @@ class KRData:
 
 class USData:
     def __init__(self, kis):
-        self.m = STK_MARKETS["US"]
+        self.m = MARKETS["US"]
         self.kis = kis
         self.watch = [s.strip() for s in os.getenv("US_WATCHLIST", DEFAULT_US).split(",") if s.strip()]
         self.warned = False
@@ -1345,14 +1579,11 @@ class USData:
 
     def _page(self, code, bymd):
         exch, sym = code.split(":")
-        # BYMD가 빈 값이면 서버/모의투자 환경에 따라 당일 봉이 누락될 수 있으므로 오늘 날짜를 명시적으로 전달
-        query_bymd = bymd if bymd else self.today()
         j = self.kis.get("/uapi/overseas-price/v1/quotations/dailyprice", "HHDFS76240000", {
-            "AUTH": "", "EXCD": exch, "SYMB": sym, "GUBN": "0", "BYMD": query_bymd, "MODP": "1"})
+            "AUTH": "", "EXCD": exch, "SYMB": sym, "GUBN": "0", "BYMD": bymd, "MODP": "1"})
         if j is None:
             return None
-        out = []
-        rows = j.get("output2") or []
+        out, rows = [], j.get("output2") or []
         for r in rows:
             try:
                 b = {"t": r["xymd"], "o": _f(r["open"]), "h": _f(r["high"]), "l": _f(r["low"]),
@@ -1372,7 +1603,7 @@ class USData:
 
     def history(self, code, days):
         stop = (self.now() - timedelta(days=days)).strftime("%Y%m%d")
-        bymd, seen = self.today(), {}
+        bymd, seen = "", {}
         for _ in range(12):
             rows = self._page(code, bymd)
             if not rows:
@@ -1389,7 +1620,7 @@ class USData:
         return code.split(":")[1]
 
 
-class HistDaily:
+class StockReplay:
     def __init__(self, mkt, hist, pool, names=None, start=70, end=None):
         self.m = mkt
         self.hist = {c: b for c, b in hist.items() if b}
@@ -1397,7 +1628,8 @@ class HistDaily:
         self.pool_ = [c for c in pool if c in self.hist]
         self.names = names or {}
         self.dates = self.keys[mkt.proxy]
-        self.i = min(start, len(self.dates) - 1)
+        self.start = min(start, len(self.dates) - 1)
+        self.i = self.start
         self.end = len(self.dates) if end is None else end
 
     def today(self):
@@ -1424,7 +1656,7 @@ class HistDaily:
             if v and len(v) >= 20 and v[-1]["t"] == self.today():
                 sc.append((sum(b["c"] * b["v"] for b in v), c))
         sc.sort(reverse=True)
-        return [c for _, c in sc[:STK_CFG["UNIVERSE_SIZE"]]]
+        return [c for _, c in sc[:SC["UNIVERSE_SIZE"]]]
 
     def advance(self):
         self.i += 1
@@ -1438,7 +1670,41 @@ class HistDaily:
         return "%s(%s)" % (self.names.get(code, code), code)
 
 
-def stk_compute_features(bars, mbars):
+def stock_sim_hist(mkt, days=600, n_sym=40, seed=11):
+    rng = random.Random(seed)
+    syms = ["%06d" % (100000 + i) for i in range(n_sym)]
+    allc = syms + [mkt.proxy]
+    st = {s: {"p": rng.choice([3000, 15000, 60000, 250000]), "ma": None, "pr": 0.0, "news": 0} for s in allc}
+    hist = {s: [] for s in allc}
+    d, mk, n = datetime(2024, 6, 3), 0.0, 0
+    while n < days:
+        if d.weekday() < 5:
+            mk = 0.2 * mk + rng.gauss(0.0003, 0.011)
+            k = d.strftime("%Y%m%d")
+            for s in allc:
+                x = st[s]
+                p = x["p"]
+                x["ma"] = p if x["ma"] is None else x["ma"] * 0.9 + p * 0.1
+                dev = (p - x["ma"]) / x["ma"]
+                if s != mkt.proxy and rng.random() < 0.015:
+                    x["news"] = rng.randint(2, 6) * rng.choice([1, -1])
+                drift = 0.012 * (1 if x["news"] > 0 else -1) if x["news"] else 0.0
+                x["news"] -= (1 if x["news"] > 0 else -1) if x["news"] else 0
+                beta = 0.0 if s == mkt.proxy else 1.2
+                r = -0.08 * dev + 0.08 * x["pr"] + beta * mk + drift + rng.gauss(0, 0.022 if s != mkt.proxy else 0.004)
+                o = p * (1 + rng.gauss(0, 0.008))
+                c = max(1.0, p * (1 + r))
+                h = max(o, c) * (1 + abs(rng.gauss(0, 0.01)))
+                l = min(o, c) * (1 - abs(rng.gauss(0, 0.01)))
+                v = rng.lognormvariate(13, 0.4) * (3 if x["news"] else 1)
+                hist[s].append({"t": k, "o": o, "h": h, "l": l, "c": c, "v": v})
+                x["p"], x["pr"] = c, r
+            n += 1
+        d += timedelta(days=1)
+    return hist, syms, {s: "가상%s" % s[-2:] for s in syms}
+
+
+def stock_features(bars, mbars):
     if len(bars) < 70:
         return None
     c = [b["c"] for b in bars]
@@ -1447,7 +1713,7 @@ def stk_compute_features(bars, mbars):
     diffs = [c[i] - c[i - 1] for i in range(len(c) - 14, len(c))]
     gain = sum(x for x in diffs if x > 0) / 14
     loss = -sum(x for x in diffs if x < 0) / 14
-    rsi = 50.0 if (gain == 0 and loss == 0) else (100.0 if loss == 0 else 100 - 100 / (1 + gain / loss))
+    rsi = 50.0 if gain == 0 and loss == 0 else (100.0 if loss == 0 else 100 - 100 / (1 + gain / loss))
     w = c[-20:]
     ma20 = sum(w) / 20
     sd = math.sqrt(sum((x - ma20) ** 2 for x in w) / 20) or 1e-12
@@ -1479,7 +1745,7 @@ def stk_compute_features(bars, mbars):
             "bucket": "상승장" if mup else "하락장", "turn": last > bars[-1]["o"]}
 
 
-STK_TAG_DESC = {
+STOCK_TAGS = {
     "RSI과매도": "RSI 25 아래 — 과하게 팔림", "RSI약세": "RSI 35 아래", "RSI과열": "RSI 75 위 — 과하게 오름",
     "RSI강세": "RSI 65 위", "20일선하단이탈": "20일 평균보다 8% 넘게 아래", "20일선상단이탈": "20일 평균보다 8% 넘게 위",
     "20일선근접": "20일 평균 근처", "Z급락": "20일 기준 크게 아래로 벗어남", "Z급등": "20일 기준 크게 위로 벗어남",
@@ -1493,7 +1759,7 @@ STK_TAG_DESC = {
 }
 
 
-def stk_make_tags(f):
+def stock_tags(f):
     t = []
     r = f["rsi"]
     if r < 25: t.append("RSI과매도")
@@ -1527,25 +1793,17 @@ def stk_make_tags(f):
     return sorted(t)
 
 
-def stk_patterns_of(tags):
-    out = []
-    for k in range(1, STK_CFG["MAX_TAGS_IN_PATTERN"] + 1):
-        for combo in itertools.combinations(tags, k):
-            out.append("+".join(combo))
-    return out
+STOCK_MR_DEFAULT = {"rsi": 30, "z": -2.0, "dev": -10.0, "mkt": -99.0, "volr": 0.0, "turn": 0}
+STOCK_MR_GRID = {"rsi": [30, 25, 20], "z": [-2.0, -2.5], "dev": [-10.0, -15.0, -20.0],
+                 "mkt": [-99.0, -3.0, 0.0], "volr": [0.0, 1.5], "turn": [0, 1]}
 
 
-MR_DEFAULT = {"rsi": 30, "z": -2.0, "dev": -10.0, "mkt": -99.0, "volr": 0.0, "turn": 0}
-MR_GRID = {"rsi": [30, 25, 20], "z": [-2.0, -2.5], "dev": [-10.0, -15.0, -20.0],
-           "mkt": [-99.0, -3.0, 0.0], "volr": [0.0, 1.5], "turn": [0, 1]}
-
-
-def mr_ok(f, p):
+def stock_mr_ok(f, p):
     return ((f["z20"] <= p["z"] or f["dev20"] <= p["dev"]) and f["rsi"] <= p["rsi"]
             and f["mret"] > p["mkt"] and f["volr"] >= p["volr"] and (not p["turn"] or f["turn"]))
 
 
-def mr_desc(p):
+def stock_mr_desc(p):
     parts = ["RSI ≤ %g" % p["rsi"], "(Z ≤ %g 또는 20일선 대비 ≤ %g%%)" % (p["z"], p["dev"])]
     if p["mkt"] > -50:
         parts.append("지수 1주 > %+g%%" % p["mkt"])
@@ -1556,13 +1814,13 @@ def mr_desc(p):
     return " · ".join(parts)
 
 
-def stk_rule_candidates(f, mr):
+def stock_rules(f, mr):
     out = []
     if f["volr"] >= 2 and f["ret5"] >= 8 and f["dev20"] > 0 and f["mret"] > -2:
         out.append(("모멘텀", "L"))
     if f["volr"] >= 2 and f["ret5"] <= -8 and f["dev20"] < 0 and f["mret"] < 2:
         out.append(("모멘텀", "S"))
-    if mr_ok(f, mr):
+    if stock_mr_ok(f, mr):
         out.append(("평균회귀", "L"))
     if (f["z20"] >= 2.2 or f["dev20"] >= 15) and f["rsi"] >= 75:
         out.append(("평균회귀", "S"))
@@ -1573,15 +1831,15 @@ def stk_rule_candidates(f, mr):
     return out
 
 
-def stk_levels(f):
-    s = min(STK_CFG["STOP_MAX_PCT"], max(STK_CFG["STOP_MIN_PCT"], STK_CFG["STOP_ATR_MULT"] * f["atr"]))
-    return s, s * STK_CFG["RR"]
+def stock_levels(f):
+    s = min(SC["STOP_MAX_PCT"], max(SC["STOP_MIN_PCT"], SC["STOP_ATR_MULT"] * f["atr"]))
+    return s, s * SC["RR"]
 
 
 def step_trade(d, E, S, T, b, first, cost):
-    sp = E * (1 - S / 100) if d == "L" else E * (1 + S / 100)
-    tp = E * (1 + T / 100) if d == "L" else E * (1 - T / 100)
+    """하루 봉으로 판정. 갭으로 손절·목표를 넘어 시작하면 시가 청산, 같은 날 둘 다 닿으면 손절 우선"""
     sign = 1 if d == "L" else -1
+    sp, tp = E * (1 - sign * S / 100), E * (1 + sign * T / 100)
     if not first:
         if (b["o"] - sp) * sign <= 0:
             r = (b["o"] / E - 1) * 100 * sign - cost
@@ -1589,9 +1847,10 @@ def step_trade(d, E, S, T, b, first, cost):
         if (b["o"] - tp) * sign >= 0:
             r = (b["o"] / E - 1) * 100 * sign - cost
             return r > 0, r, "갭 목표"
-    if (b["l"] - sp) * sign <= 0 if d == "L" else (b["h"] - sp) * sign <= 0:
+    worst, best = (b["l"], b["h"]) if d == "L" else (b["h"], b["l"])
+    if (worst - sp) * sign <= 0:
         return False, -(S + cost), "손절"
-    if (b["h"] - tp) * sign >= 0 if d == "L" else (b["l"] - tp) * sign >= 0:
+    if (best - tp) * sign >= 0:
         return True, T - cost, "목표"
     return None
 
@@ -1611,119 +1870,43 @@ def simulate_trade(d, c0, S, T, after, hold, slip, cost):
     return None
 
 
-class StockBot:
-    def __init__(self, mkt, data, db_path, send_fn):
-        self.key = mkt.key
-        self.label = mkt.label
-        self.flag = mkt.flag
+class StockBot(LearnerBase):
+    tag_desc = STOCK_TAGS
+
+    def __init__(self, mkt, data, db_path, send, simulate=False):
         self.m = mkt
-        self.data = data
-        self.live = data
-        self.send_raw = send_fn
+        self.key, self.label, self.flag = mkt.key, mkt.label, mkt.flag
+        self.c = SC
+        self.cost = mkt.cost
+        self.data = self.live = data
+        self.send_raw = send
+        self.simulate = simulate
         self.learn_only = False
         self.quiet = False
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(db_path, check_same_thread=False)
-        self.db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
-        self.db.execute("""CREATE TABLE IF NOT EXISTS signals (
+        self._open_db(db_path, """CREATE TABLE IF NOT EXISTS signals (
             id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT, code TEXT, name TEXT, dir TEXT, strat TEXT,
             mode TEXT, grade TEXT, close REAL, cap REAL, stop_pct REAL, target_pct REAL, prob REAL,
             pattern TEXT, entry REAL, result TEXT, ret REAL, how TEXT, days INTEGER, cause TEXT)""")
-        self.db.commit()
-        self.pat = BetaStats(self._load("pat"))
-        self.strat = BetaStats(self._load("strat"))
-        self.cell = BetaStats(self._load("cell"))
-        self.calib = BetaStats(self._load("calib"))
-        self.state = self._load("state") or {}
         rt = self._load("runtime") or {}
         self.pending = rt.get("pending", [])
         self.day = rt.get("day")
         self.last_sent = rt.get("last_sent", {})
         self.paused = rt.get("paused", False)
-        self.mr = dict(MR_DEFAULT)
+        self.mr = dict(STOCK_MR_DEFAULT)
         self.mr.update(self.state.get("mr") or {})
         self.mbars = []
         self.busy = False
 
-    def tg(self, text):
-        if not self.quiet:
-            self.send_raw("%s %s | " % (self.m.flag, self.m.label, text))
-
-    def _load(self, k):
-        row = self.db.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
-        return json.loads(row[0]) if row else None
+    def mr_text(self):
+        return stock_mr_desc(self.mr)
 
     def save(self):
         with self.lock:
-            rt = {"pending": self.pending, "day": self.day, "last_sent": self.last_sent, "paused": self.paused}
-            for k, obj in (("pat", self.pat.d), ("strat", self.strat.d), ("cell", self.cell.d),
-                           ("calib", self.calib.d), ("state", self.state), ("runtime", rt)):
-                self.db.execute("REPLACE INTO kv VALUES (?,?)", (k, json.dumps(obj, ensure_ascii=False)))
-            self.db.commit()
-
-    def be(self, s, t):
-        return (s + self.m.cost) / (t + s)
-
-    def calibrate(self, p, sid):
-        b = "%s|b%02d" % (sid, min(19, int(p * 20)))
-        if self.calib.n(b) < 5:
-            return p
-        r = self.calib.d[b]
-        return (r[0] + p * 15.0) / (r[0] + r[1] + 15.0)
-
-    def strat_mode(self, sid):
-        n = self.strat.n(sid + "|정")
-        rn, rf = self.strat.avg_ret(sid + "|정"), self.strat.avg_ret(sid + "|역")
-        mode = "역" if (not sid.startswith("패턴") and n >= STK_CFG["STRAT_MIN_N"]
-                       and rf > rn + STK_CFG["FLIP_MARGIN"] and rf > 0) else "정"
-        best = rf if mode == "역" else rn
-        return mode, not (n >= STK_CFG["STRAT_KILL_N"] and best < 0), n
-
-    def update_states(self):
-        for sid in SIDS:
-            mode, active, n = self.strat_mode(sid)
-            new = "폐기" if not active else ("역신호" if mode == "역" else "정상")
-            old = self.state.get(sid)
-            if old != new:
-                self.state[sid] = new
-                if old is not None and n >= STK_CFG["STRAT_MIN_N"] and not self.learn_only:
-                    self.tg("⚙️ 전략 상태 변경: %s  %s → %s (정 평균 %+.2f%% · 역 %+.2f%% · 표본 %d)"
-                            % (sid, old, new, self.strat.avg_ret(sid + "|정"), self.strat.avg_ret(sid + "|역"), n))
-
-    def cell_blocked(self, sid, mode, bkt, be):
-        key = "%s|%s|%s" % (sid, mode, bkt)
-        return self.cell.n(key) >= STK_CFG["BLOCK_MIN_N"] and self.cell.mean(key) < be - STK_CFG["BLOCK_MARGIN"]
-
-    def pat_rate(self, key, d):
-        base = self.pat.mean("_전체|" + d)
-        r = self.pat.d.get(key)
-        if not r:
-            return base
-        k = STK_CFG["PAT_SHRINK"]
-        return (r[0] + base * k) / (r[0] + r[1] + k)
-
-    def pattern_evidence(self, tags, d, min_n=None):
-        min_n = min_n or STK_CFG["MIN_SAMPLES"]
-        best, best_s, by_k = None, -1, {}
-        for p in stk_patterns_of(tags):
-            key = p + "|" + d
-            n = self.pat.n(key)
-            if n < min_n:
-                continue
-            k = p.count("+") + 1
-            w, sp = by_k.get(k, (0.0, 0.0))
-            by_k[k] = (w + n, sp + self.pat_rate(key, d) * n)
-            s = self.pat.sample(key)
-            if s > best_s:
-                best, best_s = p, s
-        if not by_k:
-            return None, None
-        w, sp = by_k[max(by_k)]
-        return sp / w, best
+            self._save_kv({"pending": self.pending, "day": self.day, "last_sent": self.last_sent, "paused": self.paused})
 
     def process_pending(self, bars_by, today):
-        keep, C, H = [], self.m.cost, STK_CFG["HOLD_DAYS"]
-        slip = STK_CFG["ENTRY_SLIP_PCT"]
+        keep, C, H, slip = [], self.cost, SC["HOLD_DAYS"], SC["ENTRY_SLIP_PCT"]
         for rec in self.pending:
             bars = bars_by.get(rec["code"])
             if not bars:
@@ -1735,8 +1918,7 @@ class StockBot:
             if bars[0]["t"] > rec["chk"] and rec["chk"] != rec["t0"]:
                 self.drop(rec)
                 continue
-            new = [b for b in bars if b["t"] > rec["chk"]]
-            for b in new:
+            for b in [b for b in bars if b["t"] > rec["chk"]]:
                 first = rec.get("E") is None
                 if first:
                     rec["E"] = b["o"]
@@ -1770,28 +1952,6 @@ class StockBot:
             self.db.execute("UPDATE signals SET result='무효', how='데이터 누락' WHERE id=?", (rec["id"],))
             self.db.commit()
 
-    def learn(self, rec):
-        res = rec["res"]
-        if rec["kind"] == "obs":
-            for d in ("L", "S"):
-                if res[d][0] is None:
-                    continue
-                self.pat.add("_전체|" + d, res[d][0], res[d][1])
-                for p in stk_patterns_of(rec["tags"]):
-                    self.pat.add(p + "|" + d, res[d][0], res[d][1])
-        elif rec["kind"] == "shadow":
-            sid, d0, b = rec["sid"], rec["d0"], rec["bucket"]
-            a, o = res[d0], res[opp(d0)]
-            if a[0] is not None:
-                self.strat.add(sid + "|정", a[0], a[1])
-                self.cell.add("%s|정|%s" % (sid, b), a[0], a[1])
-            if o[0] is not None:
-                self.strat.add(sid + "|역", o[0], o[1])
-                self.cell.add("%s|역|%s" % (sid, b), o[0], o[1])
-            e = res[rec["deff"]]
-            if e[0] is not None:
-                self.calib.add("%s|b%02d" % (sid, min(19, int(rec["praw"] * 20))), e[0], e[1])
-
     def close_sent(self, rec, bars):
         rec["closed"] = True
         w, r, how, t, held = rec["res"][rec["dir"]]
@@ -1799,7 +1959,7 @@ class StockBot:
             self.db.execute("UPDATE signals SET result='미체결', how=? WHERE id=?", (how, rec["id"]))
             self.db.commit()
             self.tg("⏭ 미체결: %s — 시가 %s가 매수 상한 %s보다 높게 시작해서 패스했어요."
-                    % (rec["name"], self.m.fmt(rec["E"]), self.m.fmt(rec["c0"] * (1 + STK_CFG["ENTRY_SLIP_PCT"] / 100))))
+                    % (rec["name"], self.m.fmt(rec["E"]), self.m.fmt(rec["c0"] * (1 + SC["ENTRY_SLIP_PCT"] / 100))))
             return
         cause = "" if w else self.loss_cause(rec, bars)
         self.db.execute("UPDATE signals SET entry=?, result=?, ret=?, how=?, days=?, cause=? WHERE id=?",
@@ -1814,41 +1974,26 @@ class StockBot:
     def loss_cause(self, rec, bars):
         causes = []
         sign = 1 if rec["dir"] == "L" else -1
+        how = rec["res"][rec["dir"]][2] or ""
         mb = [b for b in self.mbars if b["t"] > rec["t0"]]
         if mb and rec.get("m0"):
             mm = (mb[-1]["c"] / rec["m0"] - 1) * 100
             if mm * sign < -2:
                 causes.append("지수가 같이 빠짐(%+.1f%%)" % mm)
-        after = [b for b in bars if b["t"] > rec["t0"]]
-        if any("갭" in (rec["res"][rec["dir"]][2] or "") for _ in [0]):
+        if "갭" in how:
             causes.append("갭으로 손절가 아래 출발")
+        after = [b for b in bars if b["t"] > rec["t0"]]
         if after and rec.get("E"):
             tgt = rec["E"] * (1 + sign * rec["T"] / 100)
             if any((b["h"] >= tgt) if sign > 0 else (b["l"] <= tgt) for b in after):
                 causes.append("손절 후 목표가 도달(휩쏘)")
-        if rec["res"][rec["dir"]][2] == "기간 만료":
-            causes.append("%d거래일 안에 방향이 안 나옴" % STK_CFG["HOLD_DAYS"])
+        if how == "기간 만료":
+            causes.append("%d거래일 안에 방향이 안 나옴" % SC["HOLD_DAYS"])
         return " · ".join(causes) or "추세 반전"
-
-    def explain(self, tags, d):
-        base = self.pat.mean("_전체|" + d)
-        pro, con = [], []
-        for t in tags:
-            key = t + "|" + d
-            if t not in STK_TAG_DESC or self.pat.n(key) < STK_CFG["MIN_SAMPLES"]:
-                continue
-            lift = (self.pat.mean(key) - base) * 100
-            if lift >= 4:
-                pro.append((lift, "%s (평소보다 적중 %+.0f%%p)" % (STK_TAG_DESC[t], lift)))
-            elif lift <= -4:
-                con.append((lift, "%s (평소보다 적중 %+.0f%%p)" % (STK_TAG_DESC[t], lift)))
-        pro.sort(reverse=True)
-        con.sort()
-        return [x for _, x in pro[:3]], [x for _, x in con[:2]]
 
     def signal_message(self, c):
         f, M = c["f"], self.m
-        cap = M.round_price(f["c"] * (1 + STK_CFG["ENTRY_SLIP_PCT"] / 100), "down")
+        cap = M.round_price(f["c"] * (1 + SC["ENTRY_SLIP_PCT"] / 100), "down")
         stop = M.round_price(f["c"] * (1 - c["S"] / 100), "down")
         tgt = M.round_price(f["c"] * (1 + c["T"] / 100), "up")
         when = "내일 장 시작" if M.key == "KR" else "오늘 밤 미국장 시작"
@@ -1856,10 +2001,10 @@ class StockBot:
         lines = [
             "📈 [매수 신호%s] %s" % ("" if c["grade"] == "강" else " · 약", c["name"]),
             "종가 %s → %s 지정가 %s 이하로 매수 (더 높게 시작하면 패스)" % (M.fmt(f["c"]), when, M.fmt(cap)),
-            "손절 −%.1f%% (≈%s) | 목표 +%.1f%% (≈%s) | 최대 %d거래일" % (c["S"], M.fmt(stop), c["T"], M.fmt(tgt), STK_CFG["HOLD_DAYS"]),
+            "손절 −%.1f%% (≈%s) | 목표 +%.1f%% (≈%s) | 최대 %d거래일" % (c["S"], M.fmt(stop), c["T"], M.fmt(tgt), SC["HOLD_DAYS"]),
             "  ※ 손절·목표가는 실제 매수가 기준으로 다시 계산하세요",
-            "예상 적중률 %.0f%% (손익분기 %.0f%%)%s" % (c["p"] * 100, c["be"] * 100,
-                                                "" if c["grade"] == "강" else " — 여유가 적은 약한 신호, 비중 작게"),
+            "예상 적중률 %.0f%% (손익분기 %.0f%%) · 예상 평균 %+.1f%%%s" % (
+                c["p"] * 100, c["be"] * 100, c["er"], "" if c["grade"] == "강" else " — 약한 신호, 비중 작게"),
             "전략: %s · %s" % (c["strat"], "정방향" if c["mode"] == "정" else "역신호 — '%s' 조건이 계속 반대로 가서 뒤집음" % c["sid"]),
         ]
         if c["strat"] == "평균회귀" and c["mode"] == "정":
@@ -1883,13 +2028,11 @@ class StockBot:
             if self.day != today:
                 if self.day:
                     for st in (self.pat, self.strat, self.cell, self.calib):
-                        st.decay(STK_CFG["DAILY_DECAY"])
-                    self.pat.prune(min_n=1.2)
+                        st.decay(SC["DAILY_DECAY"])
                 self.day = today
             self.mbars = mb
             uni = self.data.universe()
-            codes = set(uni) | {r["code"] for r in self.pending}
-            bars_by = {c: self.data.daily(c) for c in codes}
+            bars_by = {c: self.data.daily(c) for c in set(uni) | {r["code"] for r in self.pending}}
             self.process_pending(bars_by, today)
             cands = []
             for code in uni:
@@ -1901,70 +2044,33 @@ class StockBot:
             self.update_states()
             sent = 0
             if not self.learn_only and not self.paused:
-                cands.sort(key=lambda x: -x["score"])
-                for c in cands:
-                    if sent >= STK_CFG["MAX_SIGNALS_DAY"]:
+                for c in sorted(cands, key=lambda x: -x["score"]):
+                    if sent >= SC["MAX_SIGNALS_DAY"]:
                         break
                     ls = self.last_sent.get(c["code"])
-                    if ls and day_diff(ls, today) < STK_CFG["SYMBOL_COOLDOWN_DAYS"]:
+                    if ls and day_diff(ls, today) < SC["SYMBOL_COOLDOWN_DAYS"]:
                         continue
                     self.send_signal(c, today)
                     sent += 1
-            if not self.learn_only:
+            if not self.learn_only and not self.simulate:
                 self.save()
             msg = "오늘 분석 끝: %d종목 · 신호 %d건" % (len(uni), sent)
             if not self.learn_only and report and sent == 0:
-                buy_ok = [s for s in SIDS if self.state.get(s) in ("정상",) and s.endswith("매수")] + \
-                         [s for s in SIDS if self.state.get(s) == "역신호" and s.endswith("하락")]
-                self.tg("📭 %s\n매수로 이어지는 전략: %s" % (msg, ", ".join(buy_ok) or "없음 (지금 장에선 통과 전략 없음)"))
+                self.tg("📭 %s\n매수로 이어지는 전략: %s" % (msg, ", ".join(self.buy_paths()) or "없음 (지금 장에선 통과 전략 없음)"))
             return msg
 
     def scan_symbol(self, code, bars, today):
-        f = stk_compute_features(bars, self.mbars)
+        f = stock_features(bars, self.mbars)
         if not f:
             return None
-        tags = stk_make_tags(f)
-        S, T = stk_levels(f)
-        be = self.be(S, T)
+        tags = stock_tags(f)
+        S, T = stock_levels(f)
         base = {"code": code, "t0": today, "chk": today, "c0": f["c"], "S": S, "T": T, "res": {},
                 "m0": self.mbars[-1]["c"] if self.mbars else None}
         self.pending.append(dict(base, kind="obs", tags=tags, dirs=["L", "S"]))
-        cands = list(stk_rule_candidates(f, self.mr))
-        for d in (("L", "S") if STK_CFG["SEND_SHORT"] else ("L",)):
-            _, bp = self.pattern_evidence(tags, d, STK_CFG["PAT_STRAT_MIN_N"])
-            if bp and self.pat_rate(bp + "|" + d, d) >= be + STK_CFG["EDGE"]:
-                cands.append(("패턴", d))
-        best = None
-        for s, d0 in cands:
-            sid = "%s·%s" % (s, DN[d0])
-            mode, active, n = self.strat_mode(sid)
-            deff = opp(d0) if mode == "역" else d0
-            mkey = sid + ("|역" if mode == "역" else "|정")
-            p_pat, bp = self.pattern_evidence(tags, deff, STK_CFG["PAT_STRAT_MIN_N"] if s == "패턴" else None)
-            p_strat = self.strat.mean(mkey)
-            if s == "패턴" and bp:
-                p_raw = self.pat_rate(bp + "|" + deff, deff)
-            elif p_pat is not None:
-                p_raw = 0.5 * p_strat + 0.5 * p_pat
-            else:
-                p_raw = p_strat
-            self.pending.append(dict(base, kind="shadow", sid=sid, d0=d0, deff=deff, praw=p_raw,
-                                     bucket=f["bucket"], dirs=["L", "S"]))
-            p = self.calibrate(p_raw, sid)
-            if not (active and n >= STK_CFG["STRAT_MIN_N"]) or (deff == "S" and not STK_CFG["SEND_SHORT"]):
-                continue
-            if self.cell_blocked(sid, mode, f["bucket"], be) or p < be:
-                continue
-            grade = "강" if p >= be + STK_CFG["EDGE"] else "약"
-            if grade == "약" and not STK_CFG["SEND_WEAK"]:
-                continue
-            if s == "평균회귀" and p_pat is not None and p_pat < be:
-                continue
-            score = self.strat.sample(mkey) + (p - be) + (0.1 if grade == "강" else 0)
-            if not best or score > best["score"]:
-                best = {"score": score, "strat": s, "sid": sid, "mode": mode, "dir": deff, "p": p, "be": be,
-                        "pattern": bp, "S": S, "T": T, "f": f, "tags": tags, "code": code, "grade": grade,
-                        "name": self.data.name(code), "base": base}
+        best = self.decide(f, tags, stock_rules(f, self.mr), S, T, base, lambda sid: True, self.data.name(code))
+        if best:
+            best["code"], best["base"] = code, base
         return best
 
     def send_signal(self, c, today):
@@ -1979,25 +2085,21 @@ class StockBot:
         self.last_sent[c["code"]] = today
         self.tg(text)
 
+    # 사전 학습 · 조정
     def download(self):
         pool = self.live.pool()
-        log.info("[%s] 과거 일봉 내려받는 중 (%d종목)…", self.m.key, len(pool))
-        hist = {c: self.live.history(c, STK_CFG["HISTORY_DAYS"]) for c in pool + [self.m.proxy]}
-        return hist, pool
+        log.info("[%s] 과거 일봉 내려받는 중 (%d종목)…", self.key, len(pool))
+        return {c: self.live.history(c, SC["HISTORY_DAYS"]) for c in pool + [self.m.proxy]}, pool
 
     def reset_learning(self):
         with self.lock:
-            for st in (self.pat, self.strat, self.cell, self.calib):
-                st.d.clear()
-            self.pending = [r for r in self.pending if r["kind"] == "sent"]
-            for sid in SIDS:
-                self.state.pop(sid, None)
+            self.clear_stats()
             self.day = None
 
     def warmup(self, hist, pool, end=None):
         if not hist.get(self.m.proxy):
             return
-        replay = HistDaily(self.m, hist, pool, names=getattr(self.live, "names", {}), end=end)
+        replay = StockReplay(self.m, hist, pool, names=getattr(self.live, "names", {}), end=end)
         with self.lock:
             q0 = self.quiet
             sent_keep = [r for r in self.pending if r["kind"] == "sent"]
@@ -2009,15 +2111,12 @@ class StockBot:
                     replay.advance()
             finally:
                 self.data, self.learn_only, self.quiet = self.live, False, q0
-                # 모의고사 중 미청산된 가상 obs/shadow 찌꺼기 제거 (실전 통계 오염 방지)
-                self.pending = sent_keep
-                self.day = None
+            self.pending += sent_keep
             self.save()
-        span = len(replay.dates[70:replay.end])
-        self.tg("📚 과거 %d거래일 일봉으로 사전 학습을 마쳤어요.\n\n%s" % (span, self.cmd_strategy()))
+        self.tg("📚 과거 %d거래일 일봉으로 사전 학습을 마쳤어요.\n\n%s" % (replay.end - replay.start, self.cmd_strategy()))
 
     def _tune_rows(self, hist, pool):
-        H, slip, C = STK_CFG["HOLD_DAYS"], STK_CFG["ENTRY_SLIP_PCT"], self.m.cost
+        H, slip, C = SC["HOLD_DAYS"], SC["ENTRY_SLIP_PCT"], self.cost
         px = hist[self.m.proxy]
         pk = [b["t"] for b in px]
         rows = []
@@ -2025,20 +2124,21 @@ class StockBot:
             bars = hist.get(code) or []
             for i in range(70, len(bars) - H - 1):
                 j = bisect.bisect_right(pk, bars[i]["t"])
-                f = stk_compute_features(bars[max(0, i - 149):i + 1], px[max(0, j - 30):j])
-                if not f or f["rsi"] > MR_GRID["rsi"][0] or (f["z20"] > MR_GRID["z"][0] and f["dev20"] > MR_GRID["dev"][0]):
+                f = stock_features(bars[max(0, i - 149):i + 1], px[max(0, j - 30):j])
+                if not f or f["rsi"] > STOCK_MR_GRID["rsi"][0] or (
+                        f["z20"] > STOCK_MR_GRID["z"][0] and f["dev20"] > STOCK_MR_GRID["dev"][0]):
                     continue
-                S, T = stk_levels(f)
+                S, T = stock_levels(f)
                 r = simulate_trade("L", f["c"], S, T, bars[i + 1:i + 1 + H], H, slip, C)
                 if r is not None:
-                    rows.append((code, bars[i]["t"], f, r))
+                    rows.append((bars[i]["t"], f, r))
         return rows
 
     @staticmethod
     def _tune_eval(rows, p, split):
         tr, va = [], []
-        for code, t, f, r in rows:
-            if mr_ok(f, p):
+        for t, f, r in rows:
+            if stock_mr_ok(f, p):
                 (tr if t < split else va).append(r)
 
         def st(x):
@@ -2047,27 +2147,28 @@ class StockBot:
 
     def tune(self, hist, pool):
         px = hist.get(self.m.proxy) or []
-        if len(px) < STK_CFG["TUNE_VAL_DAYS"] + 120:
+        if len(px) < SC["TUNE_VAL_DAYS"] + 120:
             self.tg("조정할 과거 데이터가 부족해서 기본 과매도 조건을 써요.")
+            self.state["_tuned"] = datetime.now(KST).strftime("%Y-%m-%d")
             return
-        split = px[-(STK_CFG["TUNE_VAL_DAYS"] + STK_CFG["HOLD_DAYS"] + 1)]["t"]
+        split = px[-(SC["TUNE_VAL_DAYS"] + SC["HOLD_DAYS"] + 1)]["t"]
         rows = self._tune_rows(hist, [c for c in pool if hist.get(c)])
         res = []
-        for vals in itertools.product(*MR_GRID.values()):
-            p = dict(zip(MR_GRID.keys(), vals))
+        for vals in itertools.product(*STOCK_MR_GRID.values()):
+            p = dict(zip(STOCK_MR_GRID.keys(), vals))
             (nt, rt, wt), (nv, rv, wv) = self._tune_eval(rows, p, split)
             res.append((rt, nt, wt, nv, rv, wv, p))
-        base = self._tune_eval(rows, MR_DEFAULT, split)
-        ranked = sorted([x for x in res if x[1] >= STK_CFG["TUNE_MIN_TRAIN"]], key=lambda x: -x[0])
-        chosen = next((x for x in ranked[:3] if x[3] >= STK_CFG["TUNE_MIN_VAL"] and x[4] > 0), None)
-        lines = ["🔧 과매도 반등 조건 조정 (검증 = 최근 약 %d거래일, 처음 보는 기간)" % STK_CFG["TUNE_VAL_DAYS"],
+        base = self._tune_eval(rows, STOCK_MR_DEFAULT, split)
+        ranked = sorted([x for x in res if x[1] >= SC["TUNE_MIN_TRAIN"]], key=lambda x: -x[0])
+        chosen = next((x for x in ranked[:3] if x[3] >= SC["TUNE_MIN_VAL"] and x[4] > 0), None)
+        lines = ["🔧 과매도 반등 조건 조정 (검증 = 최근 약 %d거래일, 처음 보는 기간)" % SC["TUNE_VAL_DAYS"],
                  "기본 조건: 학습 %d건 %+.2f%% | 검증 %d건 %+.2f%%" % (base[0][0], base[0][1], base[1][0], base[1][1]),
                  "학습 성적 상위:"]
         for rt, nt, wt, nv, rv, wv, p in ranked[:3]:
             lines.append("· %s\n   학습 %d건 적중 %.0f%% 평균 %+.2f%% | 검증 %d건 적중 %.0f%% 평균 %+.2f%%"
-                         % (mr_desc(p), nt, wt * 100, rt, nv, wv * 100, rv))
-        self.mr = dict(chosen[6]) if chosen else dict(MR_DEFAULT)
-        lines.append(("✅ 채택: " + mr_desc(self.mr)) if chosen else
+                         % (stock_mr_desc(p), nt, wt * 100, rt, nv, wv * 100, rv))
+        self.mr = dict(chosen[6]) if chosen else dict(STOCK_MR_DEFAULT)
+        lines.append(("✅ 채택: " + stock_mr_desc(self.mr)) if chosen else
                      "⏸ 검증 기간에서도 플러스인 조건이 없어 기본 조건을 유지해요.")
         self.state["mr"] = dict(self.mr)
         self.state["_tuned"] = datetime.now(KST).strftime("%Y-%m-%d")
@@ -2076,12 +2177,13 @@ class StockBot:
 
     def retune(self):
         if self.busy:
-            return
+            return "이미 조정 중이에요."
         self.busy = True
         try:
             hist, pool = self.download()
             if not hist.get(self.m.proxy):
                 self.tg("과거 일봉을 못 받아서 조정을 건너뛰었어요. (API 키·권한 확인)")
+                self.state["_tuned"] = datetime.now(KST).strftime("%Y-%m-%d")
                 return
             self.tune(hist, pool)
             self.reset_learning()
@@ -2090,22 +2192,25 @@ class StockBot:
             self.busy = False
 
     def maybe_run(self):
-        now = self.live.now()
-        today = now.strftime("%Y%m%d")
         if self.busy:
             return
+        now = self.live.now()
+        today = now.strftime("%Y%m%d")
         last = self.state.get("_tuned")
-        if not last or (STK_CFG["RETUNE_DAYS"] and day_diff(last.replace("-", ""), now.astimezone(KST).strftime("%Y%m%d")) >= STK_CFG["RETUNE_DAYS"]):
+        if not last or (SC["RETUNE_DAYS"] and day_diff(last.replace("-", ""), datetime.now(KST).strftime("%Y%m%d")) >= SC["RETUNE_DAYS"]):
             self.retune()
             return
         if now.weekday() < 5 and now.time() >= self.m.run_at and self.state.get("_last_run") != today:
+            late = now - datetime.combine(now.date(), self.m.run_at).replace(tzinfo=self.m.tz) > timedelta(minutes=90)
             msg = self.run_day()
+            if msg.startswith("휴장") and not late:
+                return                       # 일봉이 아직 안 올라왔을 수 있음 → 1분 뒤 다시 시도
             self.state["_last_run"] = today
             self.save()
-            log.info("[%s] %s", self.m.key, msg)
+            log.info("[%s] %s", self.key, msg)
 
     def cmd_stats(self):
-        rows = self.db.execute("SELECT result, ret, strat, grade, cause, day FROM signals WHERE result IN ('적중','실패')").fetchall()
+        rows = self.db.execute("SELECT result, ret, strat, grade, cause FROM signals WHERE result IN ('적중','실패')").fetchall()
         miss = self.db.execute("SELECT COUNT(*) FROM signals WHERE result='미체결'").fetchone()[0]
         if not rows:
             return "아직 채점된 신호가 없어요." + (" (미체결 %d건)" % miss if miss else "")
@@ -2116,7 +2221,7 @@ class StockBot:
             tot = sum(r[1] for r in rs)
             return "%d건 · 적중 %.0f%% · 평균 %+.2f%% · 누적 %+.1f%%" % (n, w / n * 100, tot / n, tot)
 
-        out = ["📊 발송 신호 성적 (비용 %.2f%% 반영, 미체결 %d건 제외)" % (self.m.cost, miss), "전체: " + summ(rows)]
+        out = ["📊 발송 신호 성적 (비용 %.2f%% 반영, 미체결 %d건 제외)" % (self.cost, miss), "전체: " + summ(rows)]
         for g in ("강", "약"):
             rs = [r for r in rows if r[3] == g]
             if rs:
@@ -2145,138 +2250,26 @@ class StockBot:
             out.append("%s/%s %s %s%s %s" % (day[4:6], day[6:], name, s, "" if g == "강" else "(약)", st))
         return "\n".join(out)
 
-    def cmd_strategy(self):
-        out = ["🧠 전략 상태 (그림자 신호 · 평균 수익은 비용 반영)"]
-        for sid in SIDS:
-            n = self.strat.n(sid + "|정")
-            if n < 1:
-                continue
-            out.append("· %s [%s] 표본 %d | 정 %.0f%% (%+.2f%%) | 역 %.0f%% (%+.2f%%)" % (
-                sid, self.state.get(sid, "정상"), n, self.strat.mean(sid + "|정") * 100, self.strat.avg_ret(sid + "|정"),
-                self.strat.mean(sid + "|역") * 100, self.strat.avg_ret(sid + "|역")))
-        out.append("과매도 반등 조건: " + mr_desc(self.mr))
-        out.append("※ 매수로 이어지는 칸: '·매수 [정상]' 또는 '·하락 [역신호]'")
-        return "\n".join(out)
-
-    def cmd_flip(self):
-        out = ["🔁 역신호 현황 (평균 수익 기준)"]
-        for sid in SIDS:
-            if sid.startswith("패턴"):
-                continue
-            mode, _, n = self.strat_mode(sid)
-            gap = self.strat.avg_ret(sid + "|역") - self.strat.avg_ret(sid + "|정")
-            out.append("· %s: %s (역-정 %+.2f%%p, 표본 %d)" % (sid, "역신호" if mode == "역" else "정방향", gap, n))
-        return "\n".join(out)
-
-    def cmd_patterns(self):
-        mn = STK_CFG["MIN_SAMPLES"]
-        items = sorted(((self.pat_rate(k, "L"), r[3], k, self.pat.avg_ret(k)) for k, r in self.pat.d.items()
-                        if r[3] >= mn and not k.startswith("_") and k.endswith("|L")), reverse=True)
-        if not items:
-            return "아직 표본 %d개를 넘은 패턴이 없어요." % mn
-        out = ["🔎 매수 상위 패턴 (보정 적중률)"]
-        for m, n, key, ar in items[:8]:
-            out.append("· %s | 적중 %.0f%% · 평균 %+.2f%% · 표본 %d" % (key[:-2], m * 100, ar, n))
-        return "\n".join(out)
-
-    def cmd_blocked(self):
-        be = self.be(STK_CFG["STOP_MIN_PCT"], STK_CFG["STOP_MIN_PCT"] * STK_CFG["RR"])
-        out = []
-        for key, r in self.cell.d.items():
-            sid, mo, b = key.split("|")
-            if self.cell_blocked(sid, mo, b, be):
-                out.append("· %s / %s / %s — 적중 %.0f%% (표본 %d)" % (sid, "정방향" if mo == "정" else "역방향", b,
-                                                                  self.cell.mean(key) * 100, r[3]))
-        return ("🚫 차단된 칸 (손익분기 %.0f%% 기준)\n" % (be * 100) + "\n".join(out)) if out else "차단된 칸이 없어요."
-
 
 # ═════════════════════════════════════════════════════════════
-# PART 3. 통합 텔레그램 & 멀티 허브
+# 허브: 시장 봇들 + 텔레그램 명령어
 # ═════════════════════════════════════════════════════════════
-class Telegram:
-    def __init__(self, hub):
-        self.hub = hub
-        self.token = os.getenv("TELEGRAM_TOKEN", "")
-        self.chat = os.getenv("TELEGRAM_CHAT_ID", "")
-        self.enabled = bool(self.token)
-        self.offset = 0
-        self.lock = threading.Lock()
-
-    def send(self, text, chat=None):
-        chat = chat or self.chat
-        with self.lock:
-            if not self.enabled or not chat:
-                print("\n" + text + "\n" + "─" * 40)
-                return
-            for part in [text[i:i + 3900] for i in range(0, len(text), 3900)]:
-                try:
-                    requests.post("https://api.telegram.org/bot%s/sendMessage" % self.token,
-                                  json={"chat_id": chat, "text": part, "disable_web_page_preview": True}, timeout=10)
-                except Exception as e:
-                    log.warning("텔레그램 발송 실패: %s", e)
-
-    def poll_forever(self):
-        if not self.enabled:
-            return
-        while True:
-            try:
-                r = requests.get("https://api.telegram.org/bot%s/getUpdates" % self.token,
-                                 params={"offset": self.offset, "timeout": 30}, timeout=40).json()
-                for u in r.get("result", []):
-                    self.offset = u["update_id"] + 1
-                    msg = u.get("message") or u.get("channel_post") or {}
-                    chat_id = str(msg.get("chat", {}).get("id", ""))
-                    text = (msg.get("text") or "").strip()
-                    if not text:
-                        continue
-                    if not self.chat:
-                        self.send("이 채팅방의 chat_id는 %s 예요.\nTELEGRAM_CHAT_ID=%s 로 설정하고 봇을 다시 켜 주세요."
-                                  % (chat_id, chat_id), chat=chat_id)
-                        continue
-                    if chat_id != self.chat or not text.startswith("/"):
-                        continue
-                    parts = text.split()
-                    self.send(self.hub.command(parts[0].split("@")[0].lower(), parts[1:]))
-            except Exception as e:
-                log.warning("텔레그램 수신 오류: %s", e)
-                time.sleep(5)
+ALIASES = {"coin": "COIN", "코인": "COIN", "crypto": "COIN", "kr": "KR", "국내": "KR", "한국": "KR",
+           "us": "US", "미국": "US", "미장": "US"}
 
 
-ALIASES = {
-    "coin": "COIN", "코인": "COIN", "업비트": "COIN",
-    "kr": "KR", "국내": "KR", "한국": "KR",
-    "us": "US", "미국": "US", "미장": "US",
-}
-
-
-class UnifiedHub:
-    def __init__(self):
+class Hub:
+    def __init__(self, keys):
         self.tg = Telegram(self)
         self.bots = {}
-        enabled = [k.strip().upper() for k in os.getenv("ENABLED_BOTS", "COIN,KR,US").split(",") if k.strip()]
-
-        # DB_DIR 환경변수를 통해 코인/국내/미국 DB와 한투 토큰 파일을 한 폴더에 영구 보관
-        db_dir = os.getenv("DB_DIR", ".").strip() or "."
-        os.makedirs(db_dir, exist_ok=True)
-
-        if "COIN" in enabled:
-            coin_db = os.getenv("DB_PATH") or os.path.join(db_dir, "signalbot_COIN15.db")
-            self.bots["COIN"] = CoinBot(UpbitData(), coin_db, self.tg.send)
-
-        kis_key = os.getenv("KIS_APP_KEY", "").strip()
-        kis_sec = os.getenv("KIS_APP_SECRET", "").strip()
-        if ("KR" in enabled or "US" in enabled):
-            if kis_key and kis_sec:
-                kis = KISClient(kis_key, kis_sec, token_dir=db_dir)
-                if "KR" in enabled:
-                    self.bots["KR"] = StockBot(STK_MARKETS["KR"], KRData(kis), os.path.join(db_dir, "swing_KR.db"), self.tg.send)
-                if "US" in enabled:
-                    self.bots["US"] = StockBot(STK_MARKETS["US"], USData(kis), os.path.join(db_dir, "swing_US.db"), self.tg.send)
+        kis = None
+        for k in keys:
+            if k == "COIN":
+                self.bots[k] = CoinBot(UpbitData(), dpath(os.getenv("DB_PATH", "signalbot_COIN15.db")), self.tg.send)
             else:
-                log.warning("KIS_APP_KEY / KIS_APP_SECRET 미설정으로 국내·미국 주식 봇은 비활성화됩니다.")
-
-        if not self.bots:
-            sys.exit("활성화된 봇이 없습니다. ENABLED_BOTS 및 API 키를 확인하세요.")
+                kis = kis or KISClient()
+                data = KRData(kis) if k == "KR" else USData(kis)
+                self.bots[k] = StockBot(MARKETS[k], data, dpath("swing_%s.db" % k), self.tg.send)
 
     def command(self, cmd, args):
         targets = list(self.bots.values())
@@ -2284,41 +2277,26 @@ class UnifiedHub:
             k = ALIASES.get(args[0].lower(), args[0].upper())
             if k in self.bots:
                 targets = [self.bots[k]]
-            else:
-                return "알 수 없는 시장이에요. 사용 가능: %s" % ", ".join(b.label for b in self.bots.values())
-
+        names = ", ".join(b.label for b in targets)
         if cmd in ("/start", "/help"):
-            labels = ", ".join("%s %s" % (b.flag, b.label) for b in self.bots.values())
-            return ("통합 신호봇 %s (가동 중: %s)\n"
-                    "/stats 적중 통계  /today 최근 신호\n"
-                    "/strategy 전략 상태  /flip 역신호 현황\n"
-                    "/patterns 매수 상위 패턴  /blocked 차단된 칸\n"
-                    "/pause · /resume 발송 중지·재개\n"
-                    "/run 지금 바로 스캔·분석 실행\n"
-                    "/retune 사전 학습 재실행 (주식은 과매도 조건 재조정 포함)\n"
-                    "※ 뒤에 시장 지정 가능: 예) /stats 코인, /strategy 국내, /run 미국" % (VERSION, labels))
-
+            return ("통합 신호봇 %s (켜진 시장: %s)\n"
+                    "/stats 적중 통계  /today 오늘·최근 신호\n/strategy 전략 상태  /flip 역신호 현황\n"
+                    "/patterns 매수 상위 패턴  /blocked 차단된 칸\n/pause · /resume 발송 중지·재개\n"
+                    "/run 주식 지금 바로 분석  /retune 과매도 조건 재조정 + 재학습\n"
+                    "뒤에 시장 이름을 붙이면 그 시장만: /stats 코인, /run 국내, /retune 미국"
+                    % (VERSION, ", ".join(b.label for b in self.bots.values())))
         if cmd in ("/pause", "/resume"):
             for b in targets:
                 with b.lock:
-                    b.paused = (cmd == "/pause")
+                    b.paused = cmd == "/pause"
                     b.save()
-            return "%s %s 발송 %s" % ("⏸" if cmd == "/pause" else "▶️",
-                                     ", ".join(b.label for b in targets),
-                                     "중지 (학습은 계속)" if cmd == "/pause" else "재개")
-
-        if cmd == "/run":
+            return "%s %s 발송 %s" % ("⏸" if cmd == "/pause" else "▶️", names,
+                                     "중지 (학습은 계속돼요)" if cmd == "/pause" else "재개")
+        if cmd in ("/run", "/retune"):
             for b in targets:
-                fn = b.scan if b.key == "COIN" else b.run_day
-                threading.Thread(target=lambda f=fn, bb=b: self._bg(bb, f), daemon=True).start()
-            return "▶️ 즉시 스캔·분석을 시작했어요: %s" % ", ".join(b.label for b in targets)
-
-        if cmd == "/retune":
-            for b in targets:
-                fn = (lambda bb=b: bb.warmup(force=True)) if b.key == "COIN" else b.retune
-                threading.Thread(target=lambda f=fn, bb=b: self._bg(bb, f), daemon=True).start()
-            return "🔄 재조정·재학습을 시작했어요 (몇 분 소요): %s" % ", ".join(b.label for b in targets)
-
+                fn = b.run_day if cmd == "/run" else b.retune
+                threading.Thread(target=self._bg, args=(b, fn), daemon=True).start()
+            return "%s 시작했어요: %s" % ("분석" if cmd == "/run" else "재조정 (몇 분 걸려요)", names)
         fn = {"/stats": "cmd_stats", "/today": "cmd_today", "/strategy": "cmd_strategy", "/flip": "cmd_flip",
               "/patterns": "cmd_patterns", "/blocked": "cmd_blocked"}.get(cmd)
         if not fn:
@@ -2329,7 +2307,8 @@ class UnifiedHub:
                 out.append("%s %s\n%s" % (b.flag, b.label, getattr(b, fn)()))
         return "\n\n".join(out)
 
-    def _bg(self, bot, fn):
+    @staticmethod
+    def _bg(bot, fn):
         try:
             r = fn()
             if isinstance(r, str):
@@ -2338,24 +2317,31 @@ class UnifiedHub:
             log.exception("[%s] 작업 오류: %s", bot.key, e)
             bot.tg("오류가 났어요: %s" % e)
 
-    def run(self):
-        threading.Thread(target=self.tg.poll_forever, daemon=True).start()
-        labels = ", ".join("%s %s" % (b.flag, b.label) for b in self.bots.values())
-        self.tg.send("🤖 통합 신호봇 %s 시작 (%s) — /help" % (VERSION, labels))
-
-        # 코인봇 전용 스레드 (15분봉 주기)
-        if "COIN" in self.bots:
-            threading.Thread(target=self.bots["COIN"].run_loop, daemon=True).start()
-
-        # 주식봇 메인 루프 (1분 주기 장 마감 체크)
-        stk_bots = [b for k, b in self.bots.items() if k in ("KR", "US")]
+    def _stock_loop(self):
+        stocks = [b for b in self.bots.values() if isinstance(b, StockBot)]
         while True:
-            for b in stk_bots:
+            for b in stocks:
                 try:
                     b.maybe_run()
                 except Exception as e:
                     log.exception("[%s] 오류: %s", b.key, e)
             time.sleep(60)
+
+    def run(self):
+        threading.Thread(target=self.tg.poll_forever, daemon=True).start()
+        self.tg.send("🤖 통합 신호봇 %s 시작 (%s) — /help" % (VERSION, ", ".join(b.label for b in self.bots.values())))
+        if "COIN" in self.bots:
+            threading.Thread(target=self.bots["COIN"].run_loop, daemon=True).start()
+        if any(isinstance(b, StockBot) for b in self.bots.values()):
+            threading.Thread(target=self._stock_loop, daemon=True).start()
+        while True:
+            time.sleep(300)
+            for b in self.bots.values():
+                if not b.learn_only and not b.busy:
+                    try:
+                        b.save()
+                    except Exception as e:
+                        log.warning("[%s] 저장 오류: %s", b.key, e)
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -2376,10 +2362,86 @@ def start_health_server():
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), HealthHandler).serve_forever()
 
 
+# ─────────────────────────────────────────────────────────────
+# 시뮬레이션 (가짜 시세 — 로직 검증용)
+# ─────────────────────────────────────────────────────────────
+def sim_coin(quiet):
+    db = "sim_coin.db"
+    if os.path.exists(db):
+        os.remove(db)
+    hist, syms, names = coin_sim_hist(22)
+    tgm = Telegram(None, enabled=False)
+
+    class _Live:
+        pass
+    live = _Live()
+    live.names = names
+    bot = CoinBot(live, db, tgm.send, simulate=True)
+    bot.tune(hist, syms)                                   # 조정
+    bot.reset_learning()
+    cut = {c: b[:int(len(b) * 0.6)] for c, b in hist.items()}
+    bot.warmup(cut, syms)                                  # 앞 60%로 사전 학습
+    replay = CoinReplay(hist, syms, names=names, fail_rate=0.01)
+    replay.clock = _pk(cut[PROXY][-1]["t"]) + timedelta(minutes=BAR)
+    bot.data = bot.live = replay
+    tgm.quiet = quiet
+    while not replay.finished():                           # 뒤 40%는 실전처럼 발송
+        bot.scan()
+        replay.sleep()
+    tgm.quiet = False
+    print(bot.cmd_stats())
+    print("═" * 40)
+    print(bot.cmd_strategy())
+
+
+def sim_stock(quiet):
+    m = MARKETS["KR"]
+    db = "sim_stock.db"
+    if os.path.exists(db):
+        os.remove(db)
+    hist, syms, names = stock_sim_hist(m)
+    tgm = Telegram(None, enabled=False)
+
+    class _Live:
+        pass
+    live = _Live()
+    live.names = names
+    bot = StockBot(m, live, db, tgm.send, simulate=True)
+    bot.tune(hist, syms)
+    bot.reset_learning()
+    cut = int(len(hist[m.proxy]) * 0.75)
+    bot.warmup(hist, syms, end=cut)
+    replay = StockReplay(m, hist, syms, names=names, start=cut)
+    bot.data = bot.live = replay
+    tgm.quiet = quiet
+    while not replay.finished():
+        bot.run_day(report=False)
+        replay.advance()
+    tgm.quiet = False
+    print(bot.cmd_stats())
+    print("═" * 40)
+    print(bot.cmd_strategy())
+
+
 def main():
+    ap = argparse.ArgumentParser(description="통합 신호봇 " + VERSION)
+    ap.add_argument("--simulate", choices=["coin", "stock"])
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.simulate == "coin":
+        return sim_coin(args.quiet)
+    if args.simulate == "stock":
+        return sim_stock(args.quiet)
+    has_kis = bool(os.getenv("KIS_APP_KEY") and os.getenv("KIS_APP_SECRET"))
+    keys = [k.strip().upper() for k in os.getenv("MARKETS", "COIN,KR,US" if has_kis else "COIN").split(",") if k.strip()]
+    for k in keys:
+        if k not in ("COIN", "KR", "US"):
+            sys.exit("알 수 없는 시장: %s (COIN, KR, US)" % k)
+        if k in ("KR", "US") and not has_kis:
+            sys.exit("%s 시장은 KIS_APP_KEY / KIS_APP_SECRET 이 필요해요." % k)
     threading.Thread(target=start_health_server, daemon=True).start()
-    UnifiedHub().run()
+    Hub(keys).run()
 
 
 if __name__ == "__main__":
