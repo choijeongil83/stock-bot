@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+⁸#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 멀티마켓 신호봇 S1.1 — 국내 주식 · 미국 주식 · 코인 장중 단타 신호 → 텔레그램 발송
@@ -1408,7 +1408,12 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"OK")
-    def log_message(self, format, *args):
+
+  def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+    
+def log_message(self, format, *args):
         pass
 
 def start_health_server():
