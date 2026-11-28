@@ -17,6 +17,8 @@
   8) 오답 원인 태그 : 손절된 신호에 원인을 사후 기록
   9) 사전 학습      : 처음 켤 때 과거 14일 15분봉으로 그림자 학습을 미리 돌려 바로 신호 가능
 
+C2.2: 과매도 반등 조건 자동 조정(앞 14일로 고르고 뒤 7일로 검증, 통과할 때만 채택),
+      하루 감쇠 0.9로 장세 전환에 빨리 적응, /retune 명령, 7일마다 자동 재조정
 C2.1: 하루 최대 40건(보통 20건 이상), 같은 코인 2시간 간격, 손익분기는 넘지만 여유가 부족한 신호는 '약한 신호'로 표시해 발송
 
 C2.0 변경점 (C1.0 대비)
@@ -30,6 +32,7 @@ C2.0 변경점 (C1.0 대비)
 실행
   실전       : python coin_signal_bot_15m.py
   시뮬레이션 : python coin_signal_bot_15m.py --simulate --sim-days 20
+  조정 시험  : python coin_signal_bot_15m.py --simulate --tune   (가짜 시세로 조정 과정 확인)
 
 환경 변수
   TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
@@ -58,7 +61,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import requests
 
-VERSION = "C2.1"
+VERSION = "C2.2"
 KST = ZoneInfo("Asia/Seoul")
 log = logging.getLogger("coinbot")
 
@@ -90,11 +93,16 @@ CFG = {
     "SYMBOL_COOLDOWN_MIN": 120,    # 같은 종목 재발송 간격(분)
     "SEND_WEAK": 1,                # 손익분기는 넘지만 여유(EDGE)가 부족한 신호도 '약한 신호'로 발송
     "SEND_SHORT": 0,               # 하락 신호 발송 (업비트 현물이라 기본 끔, 학습은 계속)
-    "DAILY_DECAY": 0.98,           # 하루마다 과거 통계 가중치 감쇠
+    "DAILY_DECAY": 0.9,            # 하루마다 과거 통계 가중치 감쇠 (0.9 → 약 열흘 기억, 장세 전환에 빨리 적응)
     "ENTRY_SLIP_PCT": 1.5,         # 진입가보다 이만큼 넘게 올랐으면 매수하지 말 것
     "ENTRY_VALID_MIN": 120,        # 신호 후 이 시간이 지나면 매수하지 말 것
     "WARMUP_DAYS": 14,             # 처음 켤 때 과거 며칠로 사전 학습 (0이면 생략)
     "WARMUP_POOL": 80,             # 사전 학습에 쓸 종목 수 (그중 매 시점 거래대금 상위로 감시)
+    "TUNE_TRAIN_DAYS": 14,         # 과매도 반등 조정: 조건을 고르는 기간
+    "TUNE_VAL_DAYS": 7,            # 과매도 반등 조정: 처음 보는 데이터로 검증하는 기간
+    "TUNE_MIN_TRAIN": 40,          # 조정 후보가 되려면 필요한 학습 기간 표본
+    "TUNE_MIN_VAL": 15,            # 채택하려면 필요한 검증 기간 표본
+    "RETUNE_DAYS": 7,              # 이 날수마다 자동 재조정 (0이면 끔)
 }
 for _k, _v in list(CFG.items()):
     _env = os.getenv("SET_" + _k)
@@ -485,7 +493,8 @@ def compute_features(bars, mbars):
 
     return {"t": bars[-1]["t"], "c": last, "ret4h": ret(16), "ret24h": ret(96), "rsi": rsi,
             "vwap": vwap, "vdev": vdev, "z20": z20, "volr": volr, "atr": atr, "pos24": pos24,
-            "streak": streak, "mret": mret, "bucket": bucket(bars[-1]["t"])}
+            "streak": streak, "mret": mret, "bucket": bucket(bars[-1]["t"]),
+            "turn": bars[-1]["c"] > bars[-1]["o"]}
 
 
 TAG_DESC = {
@@ -555,13 +564,35 @@ def patterns_of(tags):
     return out
 
 
+# 과매도 반등(평균회귀·매수) 조건 — 조정으로 바뀜
+MR_DEFAULT = {"rsi": 32, "vdev": -5.0, "z": -2.2, "btc": -99.0, "volr": 0.0, "turn": 0}
+MR = dict(MR_DEFAULT)
+
+
+def mr_ok(f, p=None):
+    p = p or MR
+    return ((f["z20"] <= p["z"] or f["vdev"] <= p["vdev"]) and f["rsi"] <= p["rsi"]
+            and f["mret"] > p["btc"] and f["volr"] >= p["volr"] and (not p["turn"] or f["turn"]))
+
+
+def mr_desc(p):
+    parts = ["RSI ≤ %g" % p["rsi"], "(Z ≤ %g 또는 평균가 대비 ≤ %g%%)" % (p["z"], p["vdev"])]
+    if p["btc"] > -50:
+        parts.append("비트코인 4시간 > %+g%%" % p["btc"])
+    if p["volr"] > 0:
+        parts.append("거래량 ≥ %g배" % p["volr"])
+    if p["turn"]:
+        parts.append("직전 봉 양봉")
+    return " · ".join(parts)
+
+
 def rule_candidates(f):
     out = []
     if f["volr"] >= 1.8 and f["ret4h"] >= 3 and f["vdev"] > 0 and f["mret"] > -1:
         out.append(("모멘텀", "L"))
     if f["volr"] >= 1.8 and f["ret4h"] <= -3 and f["vdev"] < 0 and f["mret"] < 1:
         out.append(("모멘텀", "S"))
-    if (f["z20"] <= -2.2 or f["vdev"] <= -5) and f["rsi"] <= 32:
+    if mr_ok(f):
         out.append(("평균회귀", "L"))
     if (f["z20"] >= 2.2 or f["vdev"] >= 5) and f["rsi"] >= 70:
         out.append(("평균회귀", "S"))
@@ -630,6 +661,15 @@ class Telegram:
 # ─────────────────────────────────────────────────────────────
 # 봇
 # ─────────────────────────────────────────────────────────────
+MR_GRID = {                        # 첫 값이 가장 느슨한 값
+    "rsi": [32, 28, 25],
+    "z": [-2.2, -2.6, -3.0],
+    "vdev": [-5.0, -7.0, -10.0],
+    "btc": [-99.0, -1.0, -0.3],
+    "volr": [0.0, 2.0],
+    "turn": [0, 1],
+}
+
 STRATS = ("모멘텀", "평균회귀", "돌파", "패턴")
 SIDS = tuple("%s·%s" % (s, DN[d]) for s in STRATS for d in ("L", "S"))
 
@@ -667,6 +707,9 @@ class CoinBot:
         self.last_obs, self.last_shadow = {}, {}
         self.mbars = []
         self.last_save = time.time()
+        MR.clear()
+        MR.update(MR_DEFAULT)
+        MR.update(self.state.get("mr") or {})
 
     def tg(self, text):
         self.tgm.send("🪙 코인 | " + text)
@@ -940,9 +983,9 @@ class CoinBot:
 
     # 스캔
     def scan(self):
-        now = self.data.now()
-        day = now.strftime("%Y-%m-%d")
         with self.lock:
+            now = self.data.now()
+            day = now.strftime("%Y-%m-%d")
             if self.day != day:
                 self.new_day(day)
             if not self.uni_time or (now - self.uni_time).total_seconds() >= CFG["UNIVERSE_REFRESH_MIN"] * 60:
@@ -1051,32 +1094,153 @@ class CoinBot:
             self.save()
 
     # 사전 학습
-    def warmup(self, live):
+    def download(self, live, days):
+        pool = live.universe(CFG["WARMUP_POOL"])
+        hist = {c: live.history(c, days) for c in pool + [PROXY]}
+        return hist, pool
+
+    def warmup(self, live, hist=None, pool=None):
         days = CFG["WARMUP_DAYS"]
         if days <= 0 or self.state.get("_warm"):
             return
-        log.info("사전 학습: 과거 %d일 15분봉 내려받는 중…", days)
-        pool = live.universe(CFG["WARMUP_POOL"])
-        hist = {}
-        for c in pool + [PROXY]:
-            hist[c] = live.history(c, days)
+        if hist is None:
+            log.info("사전 학습: 과거 %d일 15분봉 내려받는 중…", days)
+            hist, pool = self.download(live, days)
         if not hist.get(PROXY):
             log.warning("사전 학습 데이터를 못 받아서 건너뜀")
             return
-        replay = HistData(hist, pool, names=live.names)
+        replay = HistData(hist, pool, names=getattr(live, "names", {}))
+        span = (replay.end - replay.clock).days
         log.info("사전 학습: 재생 시작 (%s ~ %s)", replay.clock, replay.end)
-        self.data, self.learn_only, self.tgm.quiet = replay, True, True
-        try:
-            while not replay.finished():
-                self.scan()
-                replay.sleep()
-        finally:
-            self.data, self.learn_only, self.tgm.quiet = live, False, False
-            self.uni_time = None
-        self.state["_warm"] = datetime.now(KST).strftime("%Y-%m-%d")
+        with self.lock:
+            quiet0 = self.tgm.quiet
+            self.data, self.learn_only, self.tgm.quiet = replay, True, True
+            try:
+                while not replay.finished():
+                    self.scan()
+                    replay.sleep()
+            finally:
+                self.data, self.learn_only, self.tgm.quiet = live, False, quiet0
+                self.uni_time = None
+            self.state["_warm"] = datetime.now(KST).strftime("%Y-%m-%d")
+            self.save()
+        self.tg("📚 과거 %d일 15분봉으로 사전 학습을 마쳤어요.\n\n%s" % (span, self.cmd_strategy()))
+
+    def reset_learning(self):
+        with self.lock:
+            for st in (self.pat, self.strat, self.cell, self.calib):
+                st.d.clear()
+            self.pending = [r for r in self.pending if r["kind"] == "sent"]
+            for sid in SIDS:
+                self.state.pop(sid, None)
+            self.state.pop("_warm", None)
+            self.last_obs, self.last_shadow = {}, {}
+
+    # 과매도 반등 조건 조정 — 앞 기간으로 고르고, 처음 보는 뒤 기간으로 검증
+    @staticmethod
+    def _tune_rows(hist, pool):
+        H = CFG["HORIZON_MIN"] // BAR
+        C = CFG["COST"]
+        btc = hist[PROXY]
+        bkeys = [b["t"] for b in btc]
+        rows = []
+        for code in pool:
+            bars = hist.get(code) or []
+            for i in range(100, len(bars) - H):
+                cl = bars[i]["c"]
+                # 가장 느슨한 후보보다도 안 맞으면 피처 계산 생략
+                j = bisect.bisect_right(bkeys, bars[i]["t"])
+                f = compute_features(bars[max(0, i - 199):i + 1], btc[max(0, j - 17):j])
+                if not f or f["rsi"] > MR_GRID["rsi"][0] or (f["z20"] > MR_GRID["z"][0] and f["vdev"] > MR_GRID["vdev"][0]):
+                    continue
+                S, T = CoinBot.levels(f)
+                r = None
+                for b in bars[i + 1:i + 1 + H]:
+                    if b["l"] <= cl * (1 - S / 100):
+                        r = -(S + C)
+                        break
+                    if b["h"] >= cl * (1 + T / 100):
+                        r = T - C
+                        break
+                if r is None:
+                    r = (bars[i + H]["c"] / cl - 1) * 100 - C
+                rows.append((code, bars[i]["t"], f, r))
+        rows.sort(key=lambda x: (x[0], x[1]))
+        return rows
+
+    @staticmethod
+    def _tune_eval(rows, p, split, val_end):
+        gap = CFG["OBS_EVERY_MIN"]
+        last = {}
+        tr, va = [], []
+        for code, t, f, r in rows:
+            if t > val_end or not mr_ok(f, p):
+                continue
+            lt = last.get(code)
+            if lt and (_pk(t) - _pk(lt)).total_seconds() / 60 < gap:
+                continue
+            last[code] = t
+            (tr if t < split else va).append(r)
+
+        def st(x):
+            return (len(x), sum(x) / len(x) if x else 0.0, sum(1 for v in x if v > 0) / len(x) if x else 0.0)
+        return st(tr), st(va)
+
+    def tune(self, live, hist=None, pool=None):
+        tdays, vdays = CFG["TUNE_TRAIN_DAYS"], CFG["TUNE_VAL_DAYS"]
+        if hist is None:
+            log.info("과매도 반등 조정: 과거 %d일 내려받는 중…", tdays + vdays + 1)
+            hist, pool = self.download(live, tdays + vdays + 1)
+        if not hist.get(PROXY):
+            log.warning("조정 데이터를 못 받아서 건너뜀")
+            return hist, pool
+        pool = [c for c in pool if hist.get(c)]
+        lastk = hist[PROXY][-1]["t"]
+        val_end = add_min(lastk, -CFG["HORIZON_MIN"])                    # 결과가 다 나온 시점까지만
+        split = add_min(val_end, -vdays * 1440)
+        log.info("과매도 반등 조정: 후보 계산 중 (학습 ~%s, 검증 ~%s)", split, val_end)
+        rows = self._tune_rows(hist, pool)
+        res = []
+        for vals in itertools.product(*MR_GRID.values()):
+            p = dict(zip(MR_GRID.keys(), vals))
+            (nt, rt, wt), (nv, rv, wv) = self._tune_eval(rows, p, split, val_end)
+            res.append((rt, nt, wt, nv, rv, wv, p))
+        cur = next(x for x in res if x[6] == {k: MR[k] for k in MR_GRID}) if all(MR[k] in MR_GRID[k] for k in MR_GRID) else None
+        base = self._tune_eval(rows, MR_DEFAULT, split, val_end)
+        ranked = sorted([x for x in res if x[1] >= CFG["TUNE_MIN_TRAIN"]], key=lambda x: -x[0])
+        chosen = None
+        for x in ranked[:3]:                                             # 학습 상위 3개 중 검증 통과한 첫 번째
+            if x[3] >= CFG["TUNE_MIN_VAL"] and x[4] > 0:
+                chosen = x
+                break
+        lines = ["🔧 과매도 반등(평균회귀·매수) 조건 조정",
+                 "학습 %d일 → 검증 %d일 (검증은 처음 보는 기간)" % (tdays, vdays),
+                 "기본 조건: 학습 %d건 %+.2f%% | 검증 %d건 %+.2f%%" % (base[0][0], base[0][1], base[1][0], base[1][1])]
+        lines.append("학습 성적 상위:")
+        for rt, nt, wt, nv, rv, wv, p in ranked[:3]:
+            lines.append("· %s\n   학습 %d건 적중 %.0f%% 평균 %+.2f%% | 검증 %d건 적중 %.0f%% 평균 %+.2f%%"
+                         % (mr_desc(p), nt, wt * 100, rt, nv, wv * 100, rv))
+        if chosen:
+            MR.clear()
+            MR.update(chosen[6])
+            self.state["mr"] = dict(chosen[6])
+            lines.append("✅ 채택: %s" % mr_desc(chosen[6]))
+        else:
+            MR.clear()
+            MR.update(MR_DEFAULT)
+            self.state["mr"] = dict(MR_DEFAULT)
+            lines.append("⏸ 검증 기간에서도 플러스인 조건이 없어서 기본 조건을 유지해요. (지금 장에선 과매도 반등도 어려움)")
+        self.state["_tuned"] = datetime.now(KST).strftime("%Y-%m-%d")
         self.save()
-        self.tg("📚 과거 %d일 15분봉으로 사전 학습을 마쳤어요. 이제 조건이 맞으면 바로 신호가 와요.\n\n%s"
-                % (days, self.cmd_strategy()))
+        self.tg("\n".join(lines))
+        return hist, pool
+
+    def retune(self, live):
+        """조정 → 학습 초기화 → 같은 데이터로 사전 학습"""
+        hist, pool = self.tune(live)
+        if hist and hist.get(PROXY):
+            self.reset_learning()
+            self.warmup(live, hist, pool)
 
     # 명령어
     def cmd_stats(self):
@@ -1173,7 +1337,13 @@ class CoinBot:
         if cmd in ("/start", "/help"):
             return ("코인 신호봇 %s (15분봉 · 목표 5~10%% · 최대 24시간)\n"
                     "/stats 적중 통계  /today 오늘 신호\n/strategy 전략 상태  /flip 역신호 현황\n"
-                    "/patterns 매수 상위 패턴  /blocked 차단된 칸\n/pause · /resume 발송 중지·재개" % VERSION)
+                    "/patterns 매수 상위 패턴  /blocked 차단된 칸\n/pause · /resume 발송 중지·재개\n"
+                    "/retune 과매도 반등 조건 다시 조정 + 재학습 (몇 분 걸림)\n\n과매도 반등 조건: %s" % (VERSION, mr_desc(MR)))
+        if cmd == "/retune":
+            if self.simulate or getattr(self, "_retuning", False):
+                return "이미 조정 중이에요."
+            threading.Thread(target=self._retune_bg, daemon=True).start()
+            return "🔧 과매도 반등 조건 재조정을 시작해요. 몇 분 뒤 결과를 보내 드릴게요."
         if cmd in ("/pause", "/resume"):
             with self.lock:
                 self.paused = cmd == "/pause"
@@ -1190,20 +1360,42 @@ class CoinBot:
     def run_live(self):
         threading.Thread(target=self.tgm.poll_forever, daemon=True).start()
         self.tgm.send("🤖 코인 신호봇 %s 시작 (15분봉 · 매수 신호) — /help" % VERSION)
-        live = self.data
+        live = self.live = self.data
         try:
-            self.warmup(live)
+            if not self.state.get("_tuned"):
+                self.retune(live)
+            else:
+                self.warmup(live)
         except Exception as e:
-            log.exception("사전 학습 오류(건너뜀): %s", e)
+            log.exception("조정·사전 학습 오류(건너뜀): %s", e)
             self.data, self.learn_only, self.tgm.quiet = live, False, False
         while True:
             try:
                 self.scan()
+                self._auto_retune()
             except Exception as e:
                 log.exception("스캔 오류: %s", e)
             now = datetime.now(KST)
             nxt = floor_bar(now) + timedelta(minutes=BAR, seconds=10)   # 15분봉 마감 10초 뒤
             time.sleep(max(5, (nxt - now).total_seconds()))
+
+    def _retune_bg(self):
+        self._retuning = True
+        try:
+            self.retune(self.live)
+        except Exception as e:
+            log.exception("재조정 오류: %s", e)
+            self.tg("재조정 중 오류가 났어요: %s" % e)
+        finally:
+            self._retuning = False
+
+    def _auto_retune(self):
+        n = CFG["RETUNE_DAYS"]
+        last = self.state.get("_tuned")
+        if n <= 0 or not last or getattr(self, "_retuning", False):
+            return
+        if (datetime.now(KST).date() - datetime.strptime(last, "%Y-%m-%d").date()).days >= n:
+            threading.Thread(target=self._retune_bg, daemon=True).start()
 
     def run_sim(self):
         while not self.data.finished():
@@ -1235,6 +1427,7 @@ def main():
     ap.add_argument("--simulate", action="store_true", help="가짜 시세로 로직 검증 (인터넷 불필요)")
     ap.add_argument("--sim-days", type=int, default=20)
     ap.add_argument("--quiet", action="store_true", help="시뮬레이션 중 개별 메시지 출력 생략")
+    ap.add_argument("--tune", action="store_true", help="(--simulate와 함께) 가짜 시세로 조정→재학습 과정 시험")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -1243,6 +1436,18 @@ def main():
         if os.path.exists(db):
             os.remove(db)
         hist, syms, names = make_sim_hist(args.sim_days)
+        if args.tune:
+            class _Live:
+                pass
+            live = _Live()
+            live.names = names
+            bot = CoinBot(None, db, simulate=True)
+            bot.data = live
+            bot.tune(live, hist, syms)
+            bot.reset_learning()
+            bot.warmup(live, hist, syms)
+            print(bot.command("/help"))
+            return
         bot = CoinBot(HistData(hist, syms, names=names, fail_rate=0.01), db, simulate=True)
         bot.tgm.quiet = args.quiet
         bot.run_sim()
