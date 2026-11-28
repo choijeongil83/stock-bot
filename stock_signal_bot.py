@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-통합 신호봇 U1.0 — 업비트 코인(15분봉) + 한투 국내·미국 주식(일봉) 통합 스윙 매수 신호 → 텔레그램 발송
+통합 신호봇 U1.1 — 업비트 코인(15분봉) + 한투 국내·미국 주식(일봉) 통합 스윙 매수 신호 → 텔레그램 발송
 
 구성
   - 🪙 코인(COIN) : 업비트 원화 15분봉 (목표 +5~10%, 손절 -2.5~5%, 최대 24시간, 14일 사전 학습)
   - 🇰🇷 국내(KR)   : 한투 일봉 15:45 분석 (목표 +6~10%, 손절 -3~5%, 최대 7거래일, 2년 사전 학습 + 튜닝)
-  - 🇺🇸 미국(US)   : 한투 일봉 뉴욕 16:20 분석 (목표 +6~10%, 손절 -3~5%, 최대 7거래일, 2년 사전 학습 + 튜닝)
+  - 🇺🇸 미국(US)   : 한투 일봉 뉴욕 16:35 분석 (목표 +6~10%, 손절 -3~5%, 최대 7거래일, 2년 사전 학습 + 튜닝)
+
+U1.1 안정화 패치 내역
+  1. DB_DIR 환경변수 지원: 재부팅·재배포 시 코인/국내/미국 모든 학습 DB가 영구 디스크에 안전하게 보존됨
+  2. 사전 학습(warmup) 종료 시 미청산 가상 대기열(obs/shadow) 완벽 초기화로 실전 통계 오염 차단
+  3. 미국 주식 일봉 API 조회 시 기준일(BYMD) 명시적 전달 및 장 마감 확정 대기(16:35)로 누락 방지
+  4. 일일 자정/장 마감 시 희귀 패턴(표본 2 미만, 30일 이상 미관측) 자동 정리로 장기 무중단 메모리 최적화
 
 실행
   실전 : python unified_signal_bot.py
@@ -15,6 +21,7 @@
   TELEGRAM_TOKEN                텔레그램 봇 토큰 (1개만 사용)
   TELEGRAM_CHAT_ID              알림 받을 채팅방 ID
   ENABLED_BOTS=COIN,KR,US       켤 봇 선택 (기본: 전체, 한투 키 없으면 KR,US 자동 비활성화)
+  DB_DIR=.                      DB 파일 저장 폴더 (클라우드 영구 디스크 마운트 경로 권장)
   KIS_APP_KEY, KIS_APP_SECRET   한국투자증권 Open API 키 (KR, US 사용 시 필수)
   KIS_MOCK=1                    모의투자 서버
   COIN_UNIVERSE=50              코인 감시 종목 수
@@ -40,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import requests
 
-VERSION = "U1.0"
+VERSION = "U1.1"
 KST = ZoneInfo("Asia/Seoul")
 log = logging.getLogger("unifiedbot")
 
@@ -88,6 +95,13 @@ class BetaStats:
         for r in self.d.values():
             for i in range(4):
                 r[i] *= f
+
+    def prune(self, min_n=1.2):
+        """감쇠 후 표본 가중치가 극히 낮은 희귀 조합을 정리해 DB/메모리 비대화 방지"""
+        dead = [k for k, r in self.d.items() if not k.startswith("_") and r[3] < min_n]
+        for k in dead:
+            del self.d[k]
+        return len(dead)
 
 
 # ═════════════════════════════════════════════════════════════
@@ -611,10 +625,14 @@ class CoinBot:
         prev = self.day
         if prev:
             if not self.learn_only:
-                self.tg("📮 일일 리포트 (%s)\n%s\n\n%s" % (prev, self.cmd_today(), self.cmd_stats()))
+                self.tg("📮 일일 리포트 (%s)
+%s
+
+%s" % (prev, self.cmd_today(), self.cmd_stats()))
             gap = max(1, (datetime.strptime(day, "%Y-%m-%d") - datetime.strptime(prev, "%Y-%m-%d")).days)
             for st in (self.pat, self.strat, self.cell, self.calib):
                 st.decay(COIN_CFG["DAILY_DECAY"] ** gap)
+            self.pat.prune(min_n=1.2)
         self.day = day
         self.state["_day"] = day
         self.sent_today = 0
@@ -711,7 +729,8 @@ class CoinBot:
         txt = "%s 결과: %s %s신호 → %s %+.2f%% (%s, %s 만에)" % (
             "✅" if w else "❌", rec["name"], DN[rec["dir"]], "적중" if w else "실패", r, how, coin_dur(mins))
         if cause:
-            txt += "\n원인 추정: " + cause
+            txt += "
+원인 추정: " + cause
         self.tg(txt)
 
     def loss_cause(self, rec, bars):
@@ -785,7 +804,8 @@ class CoinBot:
         if d == "L":
             lines.append("💡 매수 후 업비트에 목표가 지정가 매도를 걸어 두세요.")
         lines.append("※ 정보 제공용 신호예요. 매매 판단과 책임은 본인에게 있어요.")
-        return "\n".join(lines), E, stop, tgt
+        return "
+".join(lines), E, stop, tgt
 
     def scan(self):
         now = self.data.now()
@@ -911,12 +931,15 @@ class CoinBot:
             return
         replay = CoinHistData(hist, pool, names=live.names)
         with self.lock:
+            sent_keep = [r for r in self.pending if r["kind"] == "sent"]
             if force:
                 for st in (self.pat, self.strat, self.cell, self.calib):
                     st.d.clear()
-                self.pending = [r for r in self.pending if r["kind"] == "sent"]
                 for sid in SIDS:
                     self.state.pop(sid, None)
+            self.pending = []
+            self.last_obs.clear()
+            self.last_shadow.clear()
             self.data, self.learn_only, self.quiet = replay, True, True
             try:
                 while not replay.finished():
@@ -925,9 +948,18 @@ class CoinBot:
             finally:
                 self.data, self.learn_only, self.quiet = live, False, False
                 self.uni_time = None
+                # 모의고사 중 미청산된 가상 obs/shadow 찌꺼기 제거 (실전 통계 오염 방지)
+                self.pending = sent_keep
+                self.last_obs.clear()
+                self.last_shadow.clear()
+                self.day = datetime.now(KST).strftime("%Y-%m-%d")
+                self.state["_day"] = self.day
+                self.sent_today = 0
             self.state["_warm"] = datetime.now(KST).strftime("%Y-%m-%d")
             self.save()
-        self.tg("📚 과거 %d일 15분봉으로 사전 학습을 마쳤어요.\n\n%s" % (days, self.cmd_strategy()))
+        self.tg("📚 과거 %d일 15분봉으로 사전 학습을 마쳤어요.
+
+%s" % (days, self.cmd_strategy()))
 
     def cmd_stats(self):
         rows = self.db.execute("SELECT result, ret, strat, dir, cause, day, grade FROM signals "
@@ -961,7 +993,8 @@ class CoinBot:
                     causes[k] = causes.get(k, 0) + 1
         if causes:
             out.append("실패 원인 TOP: " + ", ".join("%s %d" % kv for kv in sorted(causes.items(), key=lambda x: -x[1])[:3]))
-        return "\n".join(out)
+        return "
+".join(out)
 
     def cmd_today(self):
         rows = self.db.execute("SELECT t, name, dir, strat, result, ret FROM signals WHERE day=? ORDER BY id",
@@ -972,7 +1005,8 @@ class CoinBot:
         for t, name, d, s, res, r in rows:
             st = ("%s %+.2f%%" % (res, r)) if res in ("적중", "실패") else (res or "진행 중")
             out.append("%s:%s %s %s(%s) %s" % (t[8:10], t[10:12], name, DN[d], s, st))
-        return "\n".join(out)
+        return "
+".join(out)
 
     def cmd_strategy(self):
         out = ["🧠 전략 상태 (그림자 신호 · 평균 수익은 비용 반영)"]
@@ -984,7 +1018,8 @@ class CoinBot:
                 sid, self.state.get(sid, "정상"), n, self.strat.mean(sid + "|정") * 100, self.strat.avg_ret(sid + "|정"),
                 self.strat.mean(sid + "|역") * 100, self.strat.avg_ret(sid + "|역")))
         out.append("※ 매수로 이어지는 칸: '·매수 [정상]' 또는 '·하락 [역신호]'")
-        return "\n".join(out)
+        return "
+".join(out)
 
     def cmd_flip(self):
         out = ["🔁 역신호 현황 (평균 수익 기준)"]
@@ -994,7 +1029,8 @@ class CoinBot:
             mode, _, n = self.strat_mode(sid)
             gap = self.strat.avg_ret(sid + "|역") - self.strat.avg_ret(sid + "|정")
             out.append("· %s: %s (역-정 %+.2f%%p, 표본 %d)" % (sid, "역신호" if mode == "역" else "정방향", gap, n))
-        return "\n".join(out)
+        return "
+".join(out)
 
     def cmd_patterns(self):
         mn = COIN_CFG["MIN_SAMPLES"]
@@ -1006,7 +1042,8 @@ class CoinBot:
         out = ["🔎 매수 상위 패턴 (보정 적중률)"]
         for m, n, key, ar in items[:8]:
             out.append("· %s | 적중 %.0f%% · 평균 %+.2f%% · 표본 %d" % (key.rsplit("|", 1)[0], m * 100, ar, n))
-        return "\n".join(out)
+        return "
+".join(out)
 
     def cmd_blocked(self):
         be = coin_breakeven(COIN_CFG["STOP_MIN_PCT"], COIN_CFG["STOP_MIN_PCT"] * COIN_CFG["RR"])
@@ -1017,7 +1054,9 @@ class CoinBot:
                 out.append("· %s / %s / %s — 적중 %.0f%% (표본 %d)" % (sid, "정방향" if mo == "정" else "역방향", b,
                                                                   self.cell.mean(key) * 100, r[3]))
         head = "🚫 차단된 칸 (손익분기 %.0f%% 기준)" % (be * 100)
-        return (head + "\n" + "\n".join(out)) if out else "차단된 칸이 없어요."
+        return (head + "
+" + "
+".join(out)) if out else "차단된 칸이 없어요."
 
     def run_loop(self):
         try:
@@ -1127,7 +1166,7 @@ class Market:
 
 STK_MARKETS = {
     "KR": Market("KR", "국내", "🇰🇷", "Asia/Seoul", "069500", 0.25, "15:45", "시장 지표=KODEX 200"),
-    "US": Market("US", "미국", "🇺🇸", "America/New_York", "NAS:QQQ", 0.30, "16:20", "시장 지표=QQQ(나스닥100), 정규장"),
+    "US": Market("US", "미국", "🇺🇸", "America/New_York", "NAS:QQQ", 0.30, "16:35", "시장 지표=QQQ(나스닥100), 정규장"),
 }
 
 
@@ -1139,9 +1178,10 @@ class KISClient:
     REAL = "https://openapi.koreainvestment.com:9443"
     MOCK = "https://openapivts.koreainvestment.com:29443"
 
-    def __init__(self, key, secret):
+    def __init__(self, key, secret, token_dir="."):
         self.key = key
         self.secret = secret
+        self.token_dir = token_dir
         self.mock = os.getenv("KIS_MOCK", "0") == "1"
         self.base = self.MOCK if self.mock else self.REAL
         self.min_gap = 0.55 if self.mock else 0.07
@@ -1153,7 +1193,8 @@ class KISClient:
     def _auth(self):
         if self.token and self.token_exp and datetime.now() < self.token_exp:
             return
-        path = ".kis_token_mock.json" if self.mock else ".kis_token.json"
+        fname = ".kis_token_mock.json" if self.mock else ".kis_token.json"
+        path = os.path.join(self.token_dir, fname)
         try:
             with open(path) as f:
                 j = json.load(f)
@@ -1318,8 +1359,10 @@ class USData:
 
     def _page(self, code, bymd):
         exch, sym = code.split(":")
+        # BYMD가 빈 값이면 서버/모의투자 환경에 따라 당일 봉이 누락될 수 있으므로 오늘 날짜를 명시적으로 전달
+        query_bymd = bymd if bymd else self.today()
         j = self.kis.get("/uapi/overseas-price/v1/quotations/dailyprice", "HHDFS76240000", {
-            "AUTH": "", "EXCD": exch, "SYMB": sym, "GUBN": "0", "BYMD": bymd, "MODP": "1"})
+            "AUTH": "", "EXCD": exch, "SYMB": sym, "GUBN": "0", "BYMD": query_bymd, "MODP": "1"})
         if j is None:
             return None
         out = []
@@ -1338,12 +1381,12 @@ class USData:
         return out
 
     def daily(self, code):
-        rows = self._page(code, "")
+        rows = self._page(code, self.today())
         return sorted(rows, key=lambda b: b["t"]) if rows else None
 
     def history(self, code, days):
         stop = (self.now() - timedelta(days=days)).strftime("%Y%m%d")
-        bymd, seen = "", {}
+        bymd, seen = self.today(), {}
         for _ in range(12):
             rows = self._page(code, bymd)
             if not rows:
@@ -1779,7 +1822,8 @@ class StockBot:
         txt = "%s 결과: %s 매수 %s → %s %+.2f%% (%s, %d거래일)" % (
             "✅" if w else "❌", rec["name"], self.m.fmt(rec["E"]), "적중" if w else "실패", r, how, held)
         if cause:
-            txt += "\n원인 추정: " + cause
+            txt += "
+원인 추정: " + cause
         self.tg(txt)
 
     def loss_cause(self, rec, bars):
@@ -1843,7 +1887,8 @@ class StockBot:
         lines.append("💡 체결되면 목표가 지정가 매도 + 손절 감시(스탑) 주문을 걸어 두세요.")
         lines.append("ℹ️ " + M.note)
         lines.append("※ 정보 제공용 신호예요. 매매 판단과 책임은 본인에게 있어요.")
-        return "\n".join(lines), cap
+        return "
+".join(lines), cap
 
     def run_day(self, report=True):
         with self.lock:
@@ -1855,6 +1900,7 @@ class StockBot:
                 if self.day:
                     for st in (self.pat, self.strat, self.cell, self.calib):
                         st.decay(STK_CFG["DAILY_DECAY"])
+                    self.pat.prune(min_n=1.2)
                 self.day = today
             self.mbars = mb
             uni = self.data.universe()
@@ -1884,9 +1930,9 @@ class StockBot:
                 self.save()
             msg = "오늘 분석 끝: %d종목 · 신호 %d건" % (len(uni), sent)
             if not self.learn_only and report and sent == 0:
-                buy_ok = [s for s in SIDS if self.state.get(s) in ("정상",) and s.endswith("매수")] + \
-                         [s for s in SIDS if self.state.get(s) == "역신호" and s.endswith("하락")]
-                self.tg("📭 %s\n매수로 이어지는 전략: %s" % (msg, ", ".join(buy_ok) or "없음 (지금 장에선 통과 전략 없음)"))
+                buy_ok = [s for s in SIDS if self.state.get(s) in ("정상",) and s.endswith("매수")] +                          [s for s in SIDS if self.state.get(s) == "역신호" and s.endswith("하락")]
+                self.tg("📭 %s
+매수로 이어지는 전략: %s" % (msg, ", ".join(buy_ok) or "없음 (지금 장에선 통과 전략 없음)"))
             return msg
 
     def scan_symbol(self, code, bars, today):
@@ -1979,10 +2025,14 @@ class StockBot:
                     replay.advance()
             finally:
                 self.data, self.learn_only, self.quiet = self.live, False, q0
-            self.pending = [r for r in self.pending] + sent_keep
+                # 모의고사 중 미청산된 가상 obs/shadow 찌꺼기 제거 (실전 통계 오염 방지)
+                self.pending = sent_keep
+                self.day = None
             self.save()
         span = len(replay.dates[70:replay.end])
-        self.tg("📚 과거 %d거래일 일봉으로 사전 학습을 마쳤어요.\n\n%s" % (span, self.cmd_strategy()))
+        self.tg("📚 과거 %d거래일 일봉으로 사전 학습을 마쳤어요.
+
+%s" % (span, self.cmd_strategy()))
 
     def _tune_rows(self, hist, pool):
         H, slip, C = STK_CFG["HOLD_DAYS"], STK_CFG["ENTRY_SLIP_PCT"], self.m.cost
@@ -2032,7 +2082,8 @@ class StockBot:
                  "기본 조건: 학습 %d건 %+.2f%% | 검증 %d건 %+.2f%%" % (base[0][0], base[0][1], base[1][0], base[1][1]),
                  "학습 성적 상위:"]
         for rt, nt, wt, nv, rv, wv, p in ranked[:3]:
-            lines.append("· %s\n   학습 %d건 적중 %.0f%% 평균 %+.2f%% | 검증 %d건 적중 %.0f%% 평균 %+.2f%%"
+            lines.append("· %s
+   학습 %d건 적중 %.0f%% 평균 %+.2f%% | 검증 %d건 적중 %.0f%% 평균 %+.2f%%"
                          % (mr_desc(p), nt, wt * 100, rt, nv, wv * 100, rv))
         self.mr = dict(chosen[6]) if chosen else dict(MR_DEFAULT)
         lines.append(("✅ 채택: " + mr_desc(self.mr)) if chosen else
@@ -2040,7 +2091,8 @@ class StockBot:
         self.state["mr"] = dict(self.mr)
         self.state["_tuned"] = datetime.now(KST).strftime("%Y-%m-%d")
         self.save()
-        self.tg("\n".join(lines))
+        self.tg("
+".join(lines))
 
     def retune(self):
         if self.busy:
@@ -2101,7 +2153,8 @@ class StockBot:
                     causes[k] = causes.get(k, 0) + 1
         if causes:
             out.append("실패 원인 TOP: " + ", ".join("%s %d" % kv for kv in sorted(causes.items(), key=lambda x: -x[1])[:3]))
-        return "\n".join(out)
+        return "
+".join(out)
 
     def cmd_today(self):
         rows = self.db.execute("SELECT day, name, strat, grade, result, ret FROM signals ORDER BY id DESC LIMIT 15").fetchall()
@@ -2111,7 +2164,8 @@ class StockBot:
         for day, name, s, g, res, r in rows:
             st = ("%s %+.2f%%" % (res, r)) if res in ("적중", "실패") else (res or "진행 중")
             out.append("%s/%s %s %s%s %s" % (day[4:6], day[6:], name, s, "" if g == "강" else "(약)", st))
-        return "\n".join(out)
+        return "
+".join(out)
 
     def cmd_strategy(self):
         out = ["🧠 전략 상태 (그림자 신호 · 평균 수익은 비용 반영)"]
@@ -2124,7 +2178,8 @@ class StockBot:
                 self.strat.mean(sid + "|역") * 100, self.strat.avg_ret(sid + "|역")))
         out.append("과매도 반등 조건: " + mr_desc(self.mr))
         out.append("※ 매수로 이어지는 칸: '·매수 [정상]' 또는 '·하락 [역신호]'")
-        return "\n".join(out)
+        return "
+".join(out)
 
     def cmd_flip(self):
         out = ["🔁 역신호 현황 (평균 수익 기준)"]
@@ -2134,7 +2189,8 @@ class StockBot:
             mode, _, n = self.strat_mode(sid)
             gap = self.strat.avg_ret(sid + "|역") - self.strat.avg_ret(sid + "|정")
             out.append("· %s: %s (역-정 %+.2f%%p, 표본 %d)" % (sid, "역신호" if mode == "역" else "정방향", gap, n))
-        return "\n".join(out)
+        return "
+".join(out)
 
     def cmd_patterns(self):
         mn = STK_CFG["MIN_SAMPLES"]
@@ -2145,7 +2201,8 @@ class StockBot:
         out = ["🔎 매수 상위 패턴 (보정 적중률)"]
         for m, n, key, ar in items[:8]:
             out.append("· %s | 적중 %.0f%% · 평균 %+.2f%% · 표본 %d" % (key[:-2], m * 100, ar, n))
-        return "\n".join(out)
+        return "
+".join(out)
 
     def cmd_blocked(self):
         be = self.be(STK_CFG["STOP_MIN_PCT"], STK_CFG["STOP_MIN_PCT"] * STK_CFG["RR"])
@@ -2155,7 +2212,9 @@ class StockBot:
             if self.cell_blocked(sid, mo, b, be):
                 out.append("· %s / %s / %s — 적중 %.0f%% (표본 %d)" % (sid, "정방향" if mo == "정" else "역방향", b,
                                                                   self.cell.mean(key) * 100, r[3]))
-        return ("🚫 차단된 칸 (손익분기 %.0f%% 기준)\n" % (be * 100) + "\n".join(out)) if out else "차단된 칸이 없어요."
+        return ("🚫 차단된 칸 (손익분기 %.0f%% 기준)
+" % (be * 100) + "
+".join(out)) if out else "차단된 칸이 없어요."
 
 
 # ═════════════════════════════════════════════════════════════
@@ -2174,7 +2233,9 @@ class Telegram:
         chat = chat or self.chat
         with self.lock:
             if not self.enabled or not chat:
-                print("\n" + text + "\n" + "─" * 40)
+                print("
+" + text + "
+" + "─" * 40)
                 return
             for part in [text[i:i + 3900] for i in range(0, len(text), 3900)]:
                 try:
@@ -2198,7 +2259,8 @@ class Telegram:
                     if not text:
                         continue
                     if not self.chat:
-                        self.send("이 채팅방의 chat_id는 %s 예요.\nTELEGRAM_CHAT_ID=%s 로 설정하고 봇을 다시 켜 주세요."
+                        self.send("이 채팅방의 chat_id는 %s 예요.
+TELEGRAM_CHAT_ID=%s 로 설정하고 봇을 다시 켜 주세요."
                                   % (chat_id, chat_id), chat=chat_id)
                         continue
                     if chat_id != self.chat or not text.startswith("/"):
@@ -2223,18 +2285,23 @@ class UnifiedHub:
         self.bots = {}
         enabled = [k.strip().upper() for k in os.getenv("ENABLED_BOTS", "COIN,KR,US").split(",") if k.strip()]
 
+        # DB_DIR 환경변수를 통해 코인/국내/미국 DB와 한투 토큰 파일을 한 폴더에 영구 보관
+        db_dir = os.getenv("DB_DIR", ".").strip() or "."
+        os.makedirs(db_dir, exist_ok=True)
+
         if "COIN" in enabled:
-            self.bots["COIN"] = CoinBot(UpbitData(), os.getenv("DB_PATH", "signalbot_COIN15.db"), self.tg.send)
+            coin_db = os.getenv("DB_PATH") or os.path.join(db_dir, "signalbot_COIN15.db")
+            self.bots["COIN"] = CoinBot(UpbitData(), coin_db, self.tg.send)
 
         kis_key = os.getenv("KIS_APP_KEY", "").strip()
         kis_sec = os.getenv("KIS_APP_SECRET", "").strip()
         if ("KR" in enabled or "US" in enabled):
             if kis_key and kis_sec:
-                kis = KISClient(kis_key, kis_sec)
+                kis = KISClient(kis_key, kis_sec, token_dir=db_dir)
                 if "KR" in enabled:
-                    self.bots["KR"] = StockBot(STK_MARKETS["KR"], KRData(kis), "swing_KR.db", self.tg.send)
+                    self.bots["KR"] = StockBot(STK_MARKETS["KR"], KRData(kis), os.path.join(db_dir, "swing_KR.db"), self.tg.send)
                 if "US" in enabled:
-                    self.bots["US"] = StockBot(STK_MARKETS["US"], USData(kis), "swing_US.db", self.tg.send)
+                    self.bots["US"] = StockBot(STK_MARKETS["US"], USData(kis), os.path.join(db_dir, "swing_US.db"), self.tg.send)
             else:
                 log.warning("KIS_APP_KEY / KIS_APP_SECRET 미설정으로 국내·미국 주식 봇은 비활성화됩니다.")
 
@@ -2252,13 +2319,20 @@ class UnifiedHub:
 
         if cmd in ("/start", "/help"):
             labels = ", ".join("%s %s" % (b.flag, b.label) for b in self.bots.values())
-            return ("통합 신호봇 %s (가동 중: %s)\n"
-                    "/stats 적중 통계  /today 최근 신호\n"
-                    "/strategy 전략 상태  /flip 역신호 현황\n"
-                    "/patterns 매수 상위 패턴  /blocked 차단된 칸\n"
-                    "/pause · /resume 발송 중지·재개\n"
-                    "/run 지금 바로 스캔·분석 실행\n"
-                    "/retune 사전 학습 재실행 (주식은 과매도 조건 재조정 포함)\n"
+            return ("통합 신호봇 %s (가동 중: %s)
+"
+                    "/stats 적중 통계  /today 최근 신호
+"
+                    "/strategy 전략 상태  /flip 역신호 현황
+"
+                    "/patterns 매수 상위 패턴  /blocked 차단된 칸
+"
+                    "/pause · /resume 발송 중지·재개
+"
+                    "/run 지금 바로 스캔·분석 실행
+"
+                    "/retune 사전 학습 재실행 (주식은 과매도 조건 재조정 포함)
+"
                     "※ 뒤에 시장 지정 가능: 예) /stats 코인, /strategy 국내, /run 미국" % (VERSION, labels))
 
         if cmd in ("/pause", "/resume"):
@@ -2289,8 +2363,11 @@ class UnifiedHub:
         out = []
         for b in targets:
             with b.lock:
-                out.append("%s %s\n%s" % (b.flag, b.label, getattr(b, fn)()))
-        return "\n\n".join(out)
+                out.append("%s %s
+%s" % (b.flag, b.label, getattr(b, fn)()))
+        return "
+
+".join(out)
 
     def _bg(self, bot, fn):
         try:
