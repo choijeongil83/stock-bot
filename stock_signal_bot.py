@@ -1,11 +1,11 @@
-⁸#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 멀티마켓 신호봇 S1.1 — 국내 주식 · 미국 주식 · 코인 장중 단타 신호 → 텔레그램 발송
 
 PICK BOT V9.28 구조를 시장 3곳에 옮긴 버전 (시장마다 따로 학습)
   1) 관찰 후 발송   : 모든 후보를 먼저 '그림자 신호'로 기록·채점하고, 충분히 맞는 것만 발송
-  2) 패턴 학습      : 상황 태그(RSI·VWAP·거래량·시장 흐름·시간대 등) 1\~3개 조합을 전부 기억·채점
+  2) 패턴 학습      : 상황 태그(RSI·VWAP·거래량·시장 흐름·시간대 등) 1~3개 조합을 전부 기억·채점
   3) 역신호(flip)   : 전략이 계속 틀리고 반대 방향이 맞으면 자동으로 반대로 발송
   4) 평균회귀 층    : 과열·과매도 이탈을 잡고, 패턴 통계와 종합검증해서 부합할 때만 발송
   5) 전략 선택      : 모멘텀·평균회귀·돌파·패턴 4전략을 Thompson 탐색으로 경쟁 → 폐기·자동 복귀
@@ -14,7 +14,7 @@ PICK BOT V9.28 구조를 시장 3곳에 옮긴 버전 (시장마다 따로 학�
   8) 오답 원인 태그 : 손절된 신호에 원인(시장 동반 하락, 휩쏘, 거래량 소멸 등)을 사후 기록
 
 시장 · 데이터
-  KR   국내 주식 : 한국투자증권 KIS Open API — 거래대금 상위 보통주, 1분봉 (09:00\~15:30)
+  KR   국내 주식 : 한국투자증권 KIS Open API — 거래대금 상위 보통주, 1분봉 (09:00~15:30)
   US   미국 주식 : 한국투자증권 KIS Open API 해외주식 1분봉 — 관심종목 목록, 정규장 (서머타임 자동)
   COIN 코인     : 업비트 공개 API(키 불필요) — 원화 마켓 거래대금 상위, 24시간
 
@@ -24,6 +24,7 @@ PICK BOT V9.28 구조를 시장 3곳에 옮긴 버전 (시장마다 따로 학�
 
 환경 변수
   MARKETS=KR,US,COIN            켤 시장 (기본 셋 다)
+  COIN_UNIVERSE=50              코인 감시 종목 수 (기본 50)
   KIS_APP_KEY, KIS_APP_SECRET   한국투자증권 Open API 키 (KR·US에 필요, COIN만 쓰면 불필요)
   KIS_MOCK=1                    모의투자 서버 (순위·해외 시세가 제한될 수 있음 → 실전 키 권장)
   US_WATCHLIST                  미국 관심종목 "NAS:AAPL,NYS:JPM,..." (기본 목록 내장)
@@ -47,6 +48,7 @@ import threading
 import itertools
 from datetime import datetime, timedelta, time as dtime
 from zoneinfo import ZoneInfo
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import requests
 
@@ -188,7 +190,8 @@ MARKETS = {
     "US": Market("US", "미국", "🇺🇸", "America/New_York", "NAS:QQQ", cost=0.20,
                  session=("09:30", "16:00"), signal=("09:35", "15:00"), force="15:45"),
     "COIN": Market("COIN", "코인", "🪙", "Asia/Seoul", "KRW-BTC", cost=0.15, continuous=True,
-                   over={"STOP_MIN_PCT": 1.0, "STOP_MAX_PCT": 4.0, "UNIVERSE_SIZE": 20}),
+                   over={"STOP_MIN_PCT": 1.0, "STOP_MAX_PCT": 4.0,
+                         "UNIVERSE_SIZE": int(os.getenv("COIN_UNIVERSE", 50))}),
 }
 
 DEFAULT_US = ("NAS:AAPL,NAS:MSFT,NAS:NVDA,NAS:TSLA,NAS:AMZN,NAS:META,NAS:GOOGL,NAS:AMD,NAS:AVGO,"
@@ -1376,6 +1379,25 @@ class Hub:
             b.save()
 
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    HTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
+
+
 def main():
     ap = argparse.ArgumentParser(description="멀티마켓 신호봇 " + VERSION)
     ap.add_argument("--simulate", action="store_true", help="가짜 시세로 로직 검증 (인터넷 불필요)")
@@ -1400,25 +1422,6 @@ def main():
     else:
         hub.run_live()
 
-
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"OK")
-
-    def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
-
-    def log_message(self, format, *args):
-        pass
-
-def start_health_server():
-    port = int(os.environ.get("PORT", 10000))
-    HTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
 
 if __name__ == "__main__":
     if "--simulate" not in sys.argv:
