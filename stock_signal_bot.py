@@ -1,39 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-코인 신호봇 C1.0 — 업비트 원화 마켓 장중 단타 신호 → 텔레그램 발송
-(멀티마켓 S1.1에서 코인만 떼어낸 버전)
+코인 신호봇 C1.0 (매수 신호 최적화 버전) — 업비트 원화 마켓 장중 단타 신호 → 텔레그램 발송
 
-구조 (PICK BOT V9.28 방식)
-  1) 관찰 후 발송   : 모든 후보를 먼저 '그림자 신호'로 기록·채점하고, 충분히 맞는 것만 발송
-  2) 패턴 학습      : 상황 태그 1~3개 조합을 기억·채점 (평소 적중률 쪽으로 당겨서 우연 걸러냄)
-  3) 역신호(flip)   : 전략이 계속 틀리고 반대 방향이 맞으면 자동으로 반대로 발송
-  4) 평균회귀 층    : 과열·과매도 이탈을 잡고, 패턴 통계와 종합검증해서 부합할 때만 발송
-  5) 전략 선택      : 모멘텀·평균회귀·돌파·패턴 4전략을 Thompson 탐색으로 경쟁 → 폐기·자동 복귀
-  6) 확률 보정      : 전략별로 예측 확률과 실제 적중률을 구간별로 맞춤
-  7) 약한 칸 차단   : (전략 × 정/역 × 시간대) 칸 중 손익분기 아래인 곳은 발송 금지
-  8) 오답 원인 태그 : 손절된 신호에 원인을 사후 기록
-
-C1.0 변경점 (S1.1 대비)
-  - 국내·미국 제거, 코인 전용
-  - 재시작해도 진행 중 신호·하루 발송 수·쿨다운 유지 (DB에 저장)
-  - 재시작할 때마다 통계가 감쇠되던 문제 수정 (날짜가 바뀐 만큼만 감쇠)
-  - 시세 조회 실패 시 가짜 '시간청산' 손실이 기록되던 문제 수정 (다음 스캔으로 미룸)
-  - 거래 없는 분을 채워서 15분·30분 수익률이 실제 시간과 맞게
-  - 관찰 간격 15분 (60분 결과끼리 덜 겹치게), 패턴 적중률은 평소 적중률 쪽으로 축소
-  - 유의 종목 제외, 하락 모멘텀에도 시장 필터, /blocked 표시 기준 통일
+주요 조정 사항 (매수 신호 빈도 및 현물 단타 최적화)
+  - SEND_SHORT = 0          : 하락(숏) 신호 발송 중지 (현물 매수 신호만 발송, 내부 학습은 유지)
+  - RR = 1.3 / EDGE = 0.01  : 목표가 도달률 및 신호 통과 문턱 현실화
+  - STOP_MIN_PCT = 0.7      : 알트코인 1분봉 변동성에 맞춘 최소 손절폭
+  - PAT_STRAT_MIN_N = 100   : 단순 1개 태그 패턴 남발 방지
+  - rule_candidates 완화    : 모멘텀·평균회귀·돌파 매수 후보 진입 기준 완화
 
 실행
-  실전       : python coin_signal_bot.py
-  시뮬레이션 : python coin_signal_bot.py --simulate --sim-days 3
+  실전       : python coin_signal_bot_2.py
+  시뮬레이션 : python coin_signal_bot_2.py --simulate --sim-days 3
 
 환경 변수
   COIN_UNIVERSE=50              감시 종목 수 (기본 50)
   COIN_EXCLUDE_WARNING=1        유의 종목 제외 (기본 1)
   TELEGRAM_TOKEN                BotFather에서 받은 토큰
   TELEGRAM_CHAT_ID              신호 받을 채팅방 ID (비워 두면 방에 아무 말이나 치면 ID를 알려 줌)
-  DB_PATH                       DB 파일 경로 (기본 signalbot_COIN.db — 기존 S1.1 학습 그대로 이어짐)
-  SET_<설정이름>=값             설정 덮어쓰기 (예: SET_RR=2.0)
+  DB_PATH                       DB 파일 경로 (기본 signalbot_COIN.db)
+  SET_<설정이름>=값             설정 덮어쓰기 (예: SET_RR=1.5)
 
 ※ 정보 제공용 신호입니다. 매매 판단과 손익 책임은 사용자 본인에게 있습니다.
 """
@@ -55,26 +42,26 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import requests
 
-VERSION = "C1.0"
+VERSION = "C1.0-BUY"
 KST = ZoneInfo("Asia/Seoul")
 log = logging.getLogger("coinbot")
 
 # ─────────────────────────────────────────────────────────────
-# 설정
+# 설정 (매수 신호 최적화 기본값 반영)
 # ─────────────────────────────────────────────────────────────
 CFG = {
     "SCAN_SEC": 60,                # 스캔 주기(초)
     "UNIVERSE_SIZE": int(os.getenv("COIN_UNIVERSE", 50)),
     "UNIVERSE_REFRESH_MIN": 10,    # 종목군 갱신 주기(분)
     "HORIZON_MIN": 60,             # 신호 유효 시간(분)
-    "STOP_MIN_PCT": 1.0,           # 최소 손절폭(%)
-    "STOP_MAX_PCT": 4.0,           # 최대 손절폭(%)
+    "STOP_MIN_PCT": 0.7,           # 최소 손절폭(%) — 기존 1.0에서 완화
+    "STOP_MAX_PCT": 3.5,           # 최대 손절폭(%)
     "STOP_ATR_MULT": 1.5,          # 손절폭 = 1분봉 ATR × 배수
-    "RR": 1.5,                     # 목표폭 = 손절폭 × RR
+    "RR": 1.3,                     # 목표폭 = 손절폭 × RR — 기존 1.5에서 완화
     "COST": 0.15,                  # 왕복 비용(%) — 수수료+슬리피지
-    "EDGE": 0.03,                  # 손익분기 대비 최소 우위
+    "EDGE": 0.01,                  # 손익분기 대비 최소 우위 — 기존 0.03에서 완화
     "MIN_SAMPLES": 20,             # 패턴이 판단에 쓰이려면 필요한 표본
-    "PAT_STRAT_MIN_N": 40,         # '패턴' 전략 후보가 되려면 필요한 패턴 표본
+    "PAT_STRAT_MIN_N": 100,        # '패턴' 전략 후보 최소 표본 — 단순 패턴 남발 방지
     "PAT_SHRINK": 20.0,            # 패턴 적중률을 평소 적중률 쪽으로 당기는 세기
     "STRAT_MIN_N": 20,             # 전략이 발송 자격을 얻는 그림자 표본
     "STRAT_KILL_N": 40,            # 전략 폐기 판단 최소 표본
@@ -83,9 +70,9 @@ CFG = {
     "FLIP_MARGIN": 0.03,           # 역방향이 이만큼 더 좋으면 역신호 모드
     "OBS_EVERY_MIN": 15,           # 종목별 관찰·그림자 기록 간격(분)
     "MAX_TAGS_IN_PATTERN": 3,      # 패턴 조합 최대 태그 수
-    "MAX_SIGNALS_DAY": 12,         # 하루 최대 발송 수
-    "SYMBOL_COOLDOWN_MIN": 60,     # 같은 종목 재발송 간격(분)
-    "SEND_SHORT": 1,               # 하락 신호(보유 시 매도·매수 금지)도 보낼지
+    "MAX_SIGNALS_DAY": 15,         # 하루 최대 발송 수
+    "SYMBOL_COOLDOWN_MIN": 45,     # 같은 종목 재발송 간격(분)
+    "SEND_SHORT": 0,               # 하락 신호 발송 끔 (매수 신호만 수신, 다시 켜려면 1)
     "DAILY_DECAY": 0.98,           # 하루마다 과거 통계 가중치 감쇠
     "STALE_MIN": 10,               # 마지막 봉이 이보다 오래되면 그 종목은 이번 스캔에서 건너뜀
 }
@@ -268,8 +255,12 @@ class UpbitData:
             krw.append(code)
         if not krw:
             return []
-        tick = self._get("/ticker", {"markets": ",".join(krw)}) or []
-        if not isinstance(tick, list):
+        tick = []
+        for i in range(0, len(krw), 100):
+            part = self._get("/ticker", {"markets": ",".join(krw[i:i + 100])})
+            if isinstance(part, list):
+                tick.extend(part)
+        if not tick:
             return []
         tick.sort(key=lambda x: x.get("acc_trade_price_24h", 0), reverse=True)
         return [t["market"] for t in tick[:size]]
@@ -290,7 +281,6 @@ class UpbitData:
                             "v": float(r["candle_acc_trade_volume"])})
             except (KeyError, ValueError):
                 continue
-        # 마지막 거래 이후 지금까지 빈 분도 채움
         if out:
             last_full = add_min(cur, -1)
             if out[-1]["t"] < last_full:
@@ -315,7 +305,7 @@ class SimData:
         self.mk = 0.0
         self.clock = datetime(2026, 11, 2, 0, 0, tzinfo=KST)
         self.end = self.clock + timedelta(days=days)
-        self.fail_rate = 0.01                       # 조회 실패 흉내 (채점 미룸 검증)
+        self.fail_rate = 0.01
 
     def _gen(self, t):
         rng = self.rng
@@ -385,7 +375,7 @@ def compute_features(bars, mbars):
     loss = -sum(d for d in diffs if d < 0) / 14
     rsi = 100.0 if loss == 0 else 100 - 100 / (1 + gain / loss)
     if gain == 0 and loss == 0:
-        rsi = 50.0                                   # 거래 없이 가격이 멈춰 있으면 중립
+        rsi = 50.0
 
     num = sum((b["h"] + b["l"] + b["c"]) / 3 * b["v"] for b in bars)
     den = sum(b["v"] for b in bars)
@@ -504,8 +494,7 @@ def opp(d):
 
 
 def resolve_dir(rec, d, bars, now_key, horizon, cost):
-    """rec의 방향 d 결과. 미결이면 None, 결정되면 [win, ret%, how]. 같은 봉에서 둘 다 닿으면 손절 우선(보수적).
-    시간청산은 유효 시간 끝 봉이 실제로 들어왔을 때만 (조회 누락으로 진입가 청산되는 것 방지)."""
+    """rec의 방향 d 결과. 미결이면 None, 결정되면 [win, ret%, how]. 같은 봉에서 둘 다 닿으면 손절 우선(보수적)."""
     E, S, T, t0 = rec["E"], rec["S"], rec["T"], rec["t0"]
     end = add_min(t0, horizon)
     last = None
@@ -610,7 +599,6 @@ class CoinBot:
         self.cell = BetaStats(self._load("cell"))       # 전략|정/역|시간대
         self.calib = BetaStats(self._load("calib"))     # 전략|확률 구간
         self.state = self._load("state") or {}
-        # 재시작해도 이어지는 런타임 상태
         rt = self._load("runtime") or {}
         self.pending = rt.get("pending", [])
         self.day = rt.get("day") or self.state.get("_day")
@@ -690,7 +678,7 @@ class CoinBot:
         return (r[0] + base * k) / (r[0] + r[1] + k)
 
     def pattern_evidence(self, tags, d, min_n=None):
-        """표본이 충분한 것 중 가장 구체적인 단계의 패턴들만 표본 가중 평균. (평균, Thompson으로 고른 대표 패턴)"""
+        """표본이 충분한 것 중 가장 구체적인 단계의 패턴들만 표본 가중 평균."""
         min_n = min_n or CFG["MIN_SAMPLES"]
         best, best_s = None, -1
         by_k = {}
@@ -712,16 +700,20 @@ class CoinBot:
 
     @staticmethod
     def rule_candidates(f):
+        """매수(L) 후보 진입 조건을 실전 1분봉 단타에 맞게 완화"""
         out = []
-        if f["volr"] >= 1.8 and f["ret15"] >= 1.0 and f["vdev"] > 0 and f["mret15"] > -0.3:
+        # 모멘텀 매수: 거래량 1.4배 이상, 15분 +0.6% 이상, VWAP 위, 비트코인 급락 아닐 때
+        if f["volr"] >= 1.4 and f["ret15"] >= 0.6 and f["vdev"] > 0 and f["mret15"] > -0.4:
             out.append(("모멘텀", "L"))
         if f["volr"] >= 1.8 and f["ret15"] <= -1.0 and f["vdev"] < 0 and f["mret15"] < 0.3:
             out.append(("모멘텀", "S"))
-        if (f["z20"] <= -2.2 or f["vdev"] <= -2.0) and f["rsi"] <= 32:
+        # 평균회귀 매수: 단기 과매도 반등 타점 완화
+        if (f["z20"] <= -1.8 or f["vdev"] <= -1.5) and f["rsi"] <= 35:
             out.append(("평균회귀", "L"))
         if (f["z20"] >= 2.2 or f["vdev"] >= 2.0) and f["rsi"] >= 70:
             out.append(("평균회귀", "S"))
-        if f["pos_day"] >= 0.95 and f["volr"] >= 1.5 and f["day_ret"] >= 3:
+        # 돌파 매수: 고점권 돌파 기준 완화
+        if f["pos_day"] >= 0.90 and f["volr"] >= 1.3 and f["day_ret"] >= 2.0:
             out.append(("돌파", "L"))
         if f["pos_day"] <= 0.05 and f["volr"] >= 1.5 and f["day_ret"] <= -3:
             out.append(("돌파", "S"))
@@ -734,7 +726,7 @@ class CoinBot:
             self.tg("📮 일일 리포트 (%s)\n%s\n\n%s" % (prev, self.cmd_today(), self.cmd_stats()))
             gap = max(1, (datetime.strptime(day, "%Y-%m-%d") - datetime.strptime(prev, "%Y-%m-%d")).days)
             for st in (self.pat, self.strat, self.cell, self.calib):
-                st.decay(CFG["DAILY_DECAY"] ** gap)       # 꺼져 있던 날수만큼만 감쇠
+                st.decay(CFG["DAILY_DECAY"] ** gap)
         self.day = day
         self.state["_day"] = day
         self.sent_today = 0
@@ -748,7 +740,7 @@ class CoinBot:
         H, C = CFG["HORIZON_MIN"], CFG["COST"]
         for rec in self.pending:
             bars = bars_by.get(rec["code"])
-            if not bars:                               # 조회 실패 → 다음 스캔에서 다시
+            if not bars:
                 keep.append(rec)
                 continue
             done = True
@@ -762,7 +754,6 @@ class CoinBot:
                     rec["res"][d] = r
             if rec["kind"] == "sent" and rec["res"].get(rec["dir"]) is not None and not rec.get("closed"):
                 self.close_sent(rec, bars)
-            # 오래 미결이면(봇이 오래 꺼져 있었음 등) 학습하지 않고 버림
             if not done and now_key > add_min(rec["t0"], H + 180):
                 if rec["kind"] == "sent" and not rec.get("closed"):
                     self.db.execute("UPDATE signals SET result=?, how=? WHERE id=?", ("무효", "데이터 누락", rec["id"]))
@@ -778,7 +769,7 @@ class CoinBot:
         if rec["kind"] == "obs":
             for d in ("L", "S"):
                 w, r, _ = rec["res"][d]
-                self.pat.add("_전체|" + d, w, r)        # 기준선(평소 적중률)
+                self.pat.add("_전체|" + d, w, r)
                 for p in patterns_of(rec["tags"]):
                     self.pat.add(p + "|" + d, w, r)
         elif rec["kind"] == "shadow":
@@ -957,7 +948,7 @@ class CoinBot:
             if self.cell_blocked(s, mode, f["bucket"], be) or p < be + CFG["EDGE"]:
                 continue
             if s == "평균회귀" and p_pat is not None and p_pat < be:
-                continue                     # 회귀 신호는 패턴 통계와 종합검증 통과해야 발송
+                continue
             score = self.strat.sample(mkey) + (p - be)
             if not best or score > best["score"]:
                 best = {"score": score, "strat": s, "mode": mode, "dir": deff, "p": p, "be": be,
@@ -983,7 +974,7 @@ class CoinBot:
         self.sent_today += 1
         self.tg(text)
         if not self.simulate:
-            self.save()                         # 발송 직후 저장 → 바로 재시작돼도 결과 채점 유지
+            self.save()
 
     # 명령어 응답
     def cmd_stats(self):
@@ -1069,7 +1060,6 @@ class CoinBot:
         return "\n".join(out)
 
     def cmd_blocked(self):
-        # 실제 차단은 신호마다 손익분기 기준. 표시는 손절폭이 최소일 때(가장 엄격한) 손익분기로 판단
         be = breakeven(CFG["STOP_MIN_PCT"], CFG["STOP_MIN_PCT"] * CFG["RR"])
         out = []
         for key, r in self.cell.d.items():
@@ -1100,13 +1090,12 @@ class CoinBot:
     # 실행
     def run_live(self):
         threading.Thread(target=self.tgm.poll_forever, daemon=True).start()
-        self.tgm.send("🤖 코인 신호봇 %s 시작 — /help" % VERSION)
+        self.tgm.send("🤖 코인 신호봇 %s 시작 (매수 신호 전용 모드) — /help" % VERSION)
         while True:
             try:
                 self.scan()
             except Exception as e:
                 log.exception("스캔 오류: %s", e)
-            # 다음 분 +2초에 스캔 (직전 1분봉이 확정된 뒤)
             now = datetime.now()
             time.sleep(max(5, CFG["SCAN_SEC"] - now.second + 2))
 
