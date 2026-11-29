@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-통합 신호봇 M1.3 — 코인(업비트 15분봉) + 국내·미국 주식(일봉 스윙)을 한 프로그램에서
+통합 신호봇 M1.5 — 코인(업비트 15분봉) + 국내·미국 주식(일봉 스윙)을 한 프로그램에서
 
   🪙 코인  : 15분마다 분석, 24시간 발송. 목표 +5~10%, 손절 −2.5~5%, 최대 24시간 보유
   🇰🇷 국내 : 15:45 장 마감 후 분석 → 퇴근 후 확인 → 다음 날 09:00 예약 매수
@@ -11,6 +11,11 @@
 학습 구조 (시장마다 따로 학습)
   관찰 후 발송 · 패턴 학습 · 전략×방향별 역신호 · 평균 수익 기준 폐기/복귀 · 확률 보정 ·
   약한 칸 차단 · 과매도 반등 조건 자동 조정(앞 기간 학습 → 처음 보는 뒤 기간 검증) · 켤 때 사전 학습
+
+M1.5 변경점
+  - 코인 감시 종목 50 → 100개 (사전 학습 후보 80 → 120개)
+  - 과매도 반등 2단계: 조정된 깐깐한 조건 = '평균회귀', 그보다 느슨한 기본 조건(RSI ≤ 32 · 급락)만
+    걸리면 '반등' 전략으로 따로 학습해서 항상 '약' 신호로 발송. 업데이트 후 처음 켤 때 한 번 다시 사전 학습
 
 M1.3 변경점
   - 관심 알림을 정식 매수 신호로 통합 + 하루 한도 100건 (같은 양식·종목 쿨다운, 성적은 '학습 중 신호'로 따로 집계)
@@ -70,7 +75,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import requests
 
-VERSION = "M1.3"
+VERSION = "M1.5"
 KST = ZoneInfo("Asia/Seoul")
 log = logging.getLogger("signalbot")
 DB_DIR = os.getenv("DB_DIR", ".")
@@ -80,7 +85,7 @@ def dpath(name):
     os.makedirs(DB_DIR, exist_ok=True)
     return name if os.path.isabs(name) else os.path.join(DB_DIR, name)
 DN = {"L": "매수", "S": "하락"}
-STRATS = ("모멘텀", "평균회귀", "돌파", "패턴")
+STRATS = ("모멘텀", "평균회귀", "반등", "돌파", "패턴")
 SIDS = tuple("%s·%s" % (s, DN[d]) for s in STRATS for d in ("L", "S"))
 
 
@@ -95,7 +100,7 @@ def _override(cfg, *prefixes):
 
 # 코인 설정
 CC = _override({
-    "UNIVERSE_SIZE": int(os.getenv("COIN_UNIVERSE", 50)),
+    "UNIVERSE_SIZE": int(os.getenv("COIN_UNIVERSE", 100)),
     "UNIVERSE_REFRESH_MIN": 60,
     "HORIZON_MIN": 1440,
     "STOP_MIN_PCT": 2.5, "STOP_MAX_PCT": 5.0, "STOP_ATR_MULT": 2.5, "RR": 2.0,
@@ -111,7 +116,7 @@ CC = _override({
     "SEND_WATCH": 1,
     "DAILY_DECAY": 0.9,
     "ENTRY_SLIP_PCT": 1.5, "ENTRY_VALID_MIN": 120,
-    "WARMUP_DAYS": 14, "WARMUP_POOL": 80,
+    "WARMUP_DAYS": 14, "WARMUP_POOL": 120,
     "TUNE_TRAIN_DAYS": 14, "TUNE_VAL_DAYS": 7, "TUNE_MIN_TRAIN": 40, "TUNE_MIN_VAL": 15,
     "RETUNE_DAYS": 7,
 }, "SET_", "SET_COIN_")
@@ -423,11 +428,11 @@ class LearnerBase:
             if er < c["RET_EDGE"] / 2:
                 no("예상 수익 부족")
                 continue
-            grade = "강" if (p >= be + c["EDGE"] and er >= c["RET_EDGE"]) else "약"
+            grade = "강" if (p >= be + c["EDGE"] and er >= c["RET_EDGE"] and s != "반등") else "약"
             if grade == "약" and not c["SEND_WEAK"]:
                 no("약한 신호 꺼짐")
                 continue
-            if s == "평균회귀" and p_pat is not None and p_pat < be:
+            if s in ("평균회귀", "반등") and p_pat is not None and p_pat < be:
                 no("패턴 근거 부족")
                 continue
             score = self.strat.sample(mkey) + (p - be) + er / 10 + (0.1 if grade == "강" else 0)
@@ -919,6 +924,8 @@ def coin_rules(f, mr):
         out.append(("모멘텀", "S"))
     if coin_mr_ok(f, mr):
         out.append(("평균회귀", "L"))
+    elif coin_mr_ok(f, COIN_MR_DEFAULT):      # 조정된 조건엔 못 미치지만 기본 과매도 조건엔 걸림
+        out.append(("반등", "L"))
     if (f["z20"] >= 2.2 or f["vdev"] >= 5) and f["rsi"] >= 70:
         out.append(("평균회귀", "S"))
     if f["pos24"] >= 0.95 and f["volr"] >= 1.5 and f["ret24h"] >= 5:
@@ -1105,7 +1112,7 @@ class CoinBot(LearnerBase):
                     c["grade"], " — 학습 중(표본 %d), 비중 작게" % c.get("n", 0))),
             "전략: %s · %s" % (c["strat"], "정방향" if c["mode"] == "정" else "역신호 — '%s' 조건이 계속 반대로 가서 뒤집음" % c["sid"]),
         ]
-        if c["strat"] == "평균회귀" and c["mode"] == "정":
+        if c["strat"] in ("평균회귀", "반등") and c["mode"] == "정":
             lines.append("🔄 과매도 반등: 평균가 대비 %+.1f%%, Z %+.1f" % (f["vdev"], f["z20"]))
         lines += ["✅ 유리: " + p for p in pro]
         lines += ["⚠️ 불리: " + x for x in con]
@@ -1381,7 +1388,11 @@ class CoinBot(LearnerBase):
         try:
             if not self.state.get("_tuned"):
                 self.retune()
+                self.state["_ver"] = "M1.5"
             else:
+                if self.state.get("_ver") != "M1.5":      # 새 '반등' 전략·종목 100개로 한 번 다시 학습
+                    self.reset_learning()
+                    self.state["_ver"] = "M1.5"
                 self.warmup()
         except Exception as e:
             log.exception("[코인] 조정·사전 학습 오류(건너뜀): %s", e)
@@ -2064,7 +2075,7 @@ class StockBot(LearnerBase):
                 c["p"] * 100, c["be"] * 100, c["er"], "" if c["grade"] == "강" else " — 약한 신호, 비중 작게"),
             "전략: %s · %s" % (c["strat"], "정방향" if c["mode"] == "정" else "역신호 — '%s' 조건이 계속 반대로 가서 뒤집음" % c["sid"]),
         ]
-        if c["strat"] == "평균회귀" and c["mode"] == "정":
+        if c["strat"] in ("평균회귀", "반등") and c["mode"] == "정":
             lines.append("🔄 과매도 반등: 20일선 대비 %+.1f%%, RSI %.0f" % (f["dev20"], f["rsi"]))
         lines += ["✅ 유리: " + p for p in pro]
         lines += ["⚠️ 불리: " + x for x in con]
