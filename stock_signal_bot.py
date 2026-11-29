@@ -12,7 +12,7 @@ except ImportError:
     ccxt = None
 
 # ============================================================
-# QUANT SIGNAL BOT V1.3 (10% 목표 스윙 수동매매 전용)
+# QUANT SIGNAL BOT V1.3 (10% 목표 스윙 수동매매 + 텔레그램 명령어 조회)
 # ============================================================
 VERSION = "SIGNAL-V1.3-SWING"
 app = Flask(__name__)
@@ -59,9 +59,9 @@ FEE_SLIPPAGE = {
     "us_stock": float(os.getenv("FEE_US", "0.0015")),
 }
 
-# --- 통계 검증·보정·자동 차단 파라미터 (손익비 2.2:1 맞춤형) ---
-MIN_RAW_PROB = float(os.getenv("MIN_RAW_PROB", "0.38"))          # 본전 승률(~32.1%) 대비 여유 확보
-MIN_NET_EV = float(os.getenv("MIN_NET_EV", "0.0080"))            # 수수료 차감 후 건당 순기댓값 +0.8% 이상
+# --- 통계 검증·보정·자동 차단 파라미터 ---
+MIN_RAW_PROB = float(os.getenv("MIN_RAW_PROB", "0.38"))
+MIN_NET_EV = float(os.getenv("MIN_NET_EV", "0.0080"))
 MAX_SIGNALS_PER_SCAN = int(os.getenv("MAX_SIGNALS_PER_SCAN", "5"))
 RS_SHRINK = float(os.getenv("RS_SHRINK", "10.0"))
 RS_VETO_Z = float(os.getenv("RS_VETO_Z", "1.4"))
@@ -545,7 +545,6 @@ def holistic_evaluate_long(setup: str, f: dict) -> dict:
 
 def scan_symbol_candidates(venue: str, symbol: str, f: dict) -> list[dict]:
     cands = []
-    # +10% 목표 스윙 기준 현실적 초기 승률 산정 (본전 승률 ~32.1%)
     if f["down_streak"] >= 4 or (f["rsi"] <= 29.0 and f["ema20_z"] <= -1.7):
         score = 0.12 + 0.04 * min(f["down_streak"], 6) + 0.08 * max(0.0, (32.0 - f["rsi"]) / 15.0) + 0.05 * min(f["vol_ratio"], 2.5)
         raw_p = min(0.58, max(0.36, 0.37 + score * 0.35))
@@ -772,13 +771,13 @@ def grade_all_open():
 
 
 # ============================================================
-# 7. 텔레그램 알림 & 메인 스캔 루프
+# 7. 텔레그램 알림 & 명령어 응답 (/상태, /추적, /성적, /도움)
 # ============================================================
 def send_telegram(message: str) -> bool:
     if not TELEGRAM_TOKEN or not CHAT_ID:
         return False
     try:
-        r = http_session.post(
+        r = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
             json={"chat_id": CHAT_ID, "text": message[:3900], "parse_mode": "HTML", "disable_web_page_preview": True},
             timeout=15,
@@ -787,6 +786,106 @@ def send_telegram(message: str) -> bool:
     except Exception as e:
         logger.warning("Telegram error: %s", e)
         return False
+
+
+def build_status_reply() -> str:
+    with db() as c:
+        open_n = c.execute("SELECT COUNT(*) FROM signals WHERE status='OPEN'").fetchone()[0]
+        sh_n = c.execute("SELECT COUNT(*) FROM shadow_signals").fetchone()[0]
+    last_t = LAST_SCAN.get("time_kst", "첫 스캔 진행 중...")
+    cand_n = LAST_SCAN.get("raw_candidates", 0)
+    sent_n = LAST_SCAN.get("sent", 0)
+    blocked_n = len(TUNER["block"])
+    return (
+        f"🤖 <b>봇 실시간 작동 상태 ({VERSION})</b>\n"
+        f"• 상태: <b>정상 가동 중</b>\n"
+        f"• 마지막 스캔: <b>{last_t}</b>\n"
+        f"• 직전 스캔 결과: 후보 {cand_n}건 → 알림 발송 {sent_n}건\n"
+        f"• 현재 추적 중 시그널: <b>{open_n}건</b>\n"
+        f"• 누적 AI 학습 표본: {sh_n}건 (보류 전략 {blocked_n}개)\n"
+        f"• 감시 시장: {', '.join(VENUE_META[v][1] for v in VENUES)}"
+    )
+
+
+def build_open_reply() -> str:
+    with db() as c:
+        rows = c.execute(
+            """SELECT venue, symbol, setup, entry_price, tp1_price, tp_price, sl_price
+               FROM signals WHERE status='OPEN' ORDER BY entry_ts DESC LIMIT 10"""
+        ).fetchall()
+    if not rows:
+        return "📭 현재 추적 중인 진행 시그널이 없습니다.\n15분마다 조건에 맞는 10% 스윙 타점을 감시하고 있습니다."
+    lines = [f"📡 <b>현재 추적 중인 시그널 ({len(rows)}건)</b>\n"]
+    for v, sym, st, ep, tp1, tp, sl in rows:
+        icon, vname = VENUE_META.get(v, ("", v))
+        lines.append(
+            f"{icon} <b>{html.escape(sym)}</b> ({SETUP_NAME.get(st, st)})\n"
+            f"  진입 {fmt_price(v, ep)} | 1차 {fmt_price(v, tp1 or ep*1.05)} | 목표 {fmt_price(v, tp)} | 손절 {fmt_price(v, sl)}"
+        )
+    return "\n".join(lines)
+
+
+def build_perf_reply() -> str:
+    with db() as c:
+        alerts = c.execute(
+            """SELECT venue, COUNT(*), SUM(CASE WHEN result='W' THEN 1 ELSE 0 END), AVG(net_ret)
+               FROM signals WHERE result IN ('W','L') GROUP BY venue"""
+        ).fetchall()
+    lines = ["📈 <b>실전 알림 누적 성적표</b>\n"]
+    if not alerts:
+        lines.append("• 아직 청산 완료된 알림이 없습니다. (최대 72시간 추적 후 집계)")
+    else:
+        for v, n, w, avg_r in alerts:
+            w = int(w or 0)
+            lines.append(f"• {VENUE_META[v][1]}: {w}/{n}승 ({w/n*100:.1f}%) 평균 {(avg_r or 0)*100:+.2f}%")
+    summary = build_daily_summary()
+    if summary:
+        lines.append("\n" + summary)
+    return "\n".join(lines)
+
+
+def telegram_command_loop():
+    """텔레그램 채팅창에서 보낸 명령어(/상태, /추적, /성적, /도움) 실시간 응답"""
+    offset = 0
+    while True:
+        if not TELEGRAM_TOKEN or not CHAT_ID:
+            time.sleep(10)
+            continue
+        try:
+            r = requests.get(
+                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
+                params={"offset": offset, "timeout": 25, "allowed_updates": '["message"]'},
+                timeout=35,
+            )
+            if not r.ok:
+                time.sleep(5)
+                continue
+            for upd in r.json().get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or {}
+                cid = str(msg.get("chat", {}).get("id", ""))
+                if cid != str(CHAT_ID):
+                    continue
+                raw_text = (msg.get("text") or "").strip()
+                if not raw_text:
+                    continue
+                cmd = raw_text.split()[0].lower()
+                if cmd in ("/상태", "/status", "/health"):
+                    send_telegram(build_status_reply())
+                elif cmd in ("/추적", "/open"):
+                    send_telegram(build_open_reply())
+                elif cmd in ("/성적", "/perf"):
+                    send_telegram(build_perf_reply())
+                elif cmd in ("/도움", "/help", "/start"):
+                    send_telegram(
+                        "🧭 <b>사용 가능한 텔레그램 명령어</b>\n\n"
+                        "• <b>/상태</b> — 봇 정상 가동 여부 및 마지막 스캔 시간 확인\n"
+                        "• <b>/추적</b> — 현재 익절/손절 감시 중인 종목 목록 확인\n"
+                        "• <b>/성적</b> — 지금까지 포착된 타점의 누적 승률·수익률 확인"
+                    )
+        except Exception as e:
+            logger.warning("Telegram polling error: %s", e)
+            time.sleep(5)
 
 
 def build_signal_message(sig: dict) -> str:
@@ -979,16 +1078,6 @@ def health():
         "status": "running",
         "version": VERSION,
         "mode": "SWING_10PCT_TARGET",
-        "guardrails": {
-            "tp1_pct": TP1_PCT,
-            "tp_final_pct": TP_PCT,
-            "sl_pct": SL_PCT,
-            "max_hold_hours": MAX_HOLD_BARS,
-            "max_chase_pct": MAX_CHASE_PCT,
-            "max_drop_pct": MAX_DROP_PCT,
-            "signal_valid_mins": SIGNAL_VALID_MINS,
-            "sl_cooldown_hours": SL_COOLDOWN_HOURS,
-        },
         "venues": VENUES,
         "tracking_open_signals": open_n,
         "total_learning_samples": sh_n,
@@ -1036,6 +1125,11 @@ def autotune_route():
 # 9. 백그라운드 실행 루프
 # ============================================================
 def background_loop():
+    send_telegram(
+        f"🟢 <b>퀀트 스윙 봇 가동 시작 ({VERSION})</b>\n"
+        f"• 스캔 주기: 15분 간격 ({', '.join(VENUE_META[v][1] for v in VENUES)})\n"
+        f"• 명령어 확인: <b>/상태</b> · <b>/추적</b> · <b>/성적</b>"
+    )
     while True:
         try:
             scan_once()
@@ -1055,6 +1149,7 @@ def start_background():
             return
         _started = True
     threading.Thread(target=background_loop, daemon=True).start()
+    threading.Thread(target=telegram_command_loop, daemon=True).start()
 
 
 init_db()
