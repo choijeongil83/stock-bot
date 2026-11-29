@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-통합 신호봇 M1.1 — 코인(업비트 15분봉) + 국내·미국 주식(일봉 스윙)을 한 프로그램에서
+통합 신호봇 M1.3 — 코인(업비트 15분봉) + 국내·미국 주식(일봉 스윙)을 한 프로그램에서
 
   🪙 코인  : 15분마다 분석, 24시간 발송. 목표 +5~10%, 손절 −2.5~5%, 최대 24시간 보유
   🇰🇷 국내 : 15:45 장 마감 후 분석 → 퇴근 후 확인 → 다음 날 09:00 예약 매수
@@ -11,6 +11,14 @@
 학습 구조 (시장마다 따로 학습)
   관찰 후 발송 · 패턴 학습 · 전략×방향별 역신호 · 평균 수익 기준 폐기/복귀 · 확률 보정 ·
   약한 칸 차단 · 과매도 반등 조건 자동 조정(앞 기간 학습 → 처음 보는 뒤 기간 검증) · 켤 때 사전 학습
+
+M1.3 변경점
+  - 관심 알림을 정식 매수 신호로 통합 + 하루 한도 100건 (같은 양식·종목 쿨다운, 성적은 '학습 중 신호'로 따로 집계)
+
+M1.2 변경점
+  - 코인 👀 관심 알림: 매수 조건은 걸렸는데 아직 검증(표본·수익)이 부족한 경우도 '검증 전' 표시로 보냄
+    (이미 손해로 확인된 조건은 제외, 성적은 /stats 에서 따로 집계, 끄려면 SET_SEND_WATCH=0)
+  - /status : 마지막 분석 시각·오늘 걸린 조건 수·안 보낸 이유를 한눈에
 
 M1.1 변경점
   - DB_DIR 하나로 모든 DB·KIS 토큰 저장 위치 지정 (클라우드 영구 디스크용)
@@ -62,7 +70,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import requests
 
-VERSION = "M1.1"
+VERSION = "M1.3"
 KST = ZoneInfo("Asia/Seoul")
 log = logging.getLogger("signalbot")
 DB_DIR = os.getenv("DB_DIR", ".")
@@ -98,8 +106,9 @@ CC = _override({
     "STRAT_MIN_N": 20, "STRAT_KILL_N": 40, "FLIP_MARGIN": 0.3,
     "BLOCK_MIN_N": 15, "BLOCK_MARGIN": 0.05,
     "OBS_EVERY_MIN": 60,
-    "MAX_SIGNALS_DAY": 40, "SYMBOL_COOLDOWN_MIN": 120,
+    "MAX_SIGNALS_DAY": 100, "SYMBOL_COOLDOWN_MIN": 120,
     "SEND_WEAK": 1, "SEND_SHORT": 0,
+    "SEND_WATCH": 1,
     "DAILY_DECAY": 0.9,
     "ENTRY_SLIP_PCT": 1.5, "ENTRY_VALID_MIN": 120,
     "WARMUP_DAYS": 14, "WARMUP_POOL": 80,
@@ -272,6 +281,7 @@ class LearnerBase:
         self.cell = BetaStats(self._load("cell"))       # 전략·방향|정/역|장세(시간대)
         self.calib = BetaStats(self._load("calib"))     # 전략·방향|확률 구간
         self.state = self._load("state") or {}
+        self.why, self._watch, self.last_scan = {}, None, None
 
     def _load(self, k):
         row = self.db.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
@@ -367,7 +377,11 @@ class LearnerBase:
             _, _, bp = self.pattern_evidence(tags, d, c["PAT_STRAT_MIN_N"])
             if bp and self.pat_rate(bp + "|" + d, d) >= be and self.pat_ret(bp + "|" + d, d) >= c["RET_EDGE"]:
                 cands.append(("패턴", d))
-        best = None
+        best, self._watch = None, None
+        why = self.why if not self.learn_only else {}
+
+        def no(reason):
+            why[reason] = why.get(reason, 0) + 1
         for s, d0 in cands:
             sid = "%s·%s" % (s, DN[d0])
             mode, active, n = self.strat_mode(sid)
@@ -386,19 +400,39 @@ class LearnerBase:
                 self.pending.append(dict(base, kind="shadow", sid=sid, d0=d0, deff=deff, praw=p_raw,
                                          bucket=f["bucket"], dirs=["L", "S"]))
             p = self.calibrate(p_raw, sid)
-            if not (active and n >= c["STRAT_MIN_N"]) or (deff == "S" and not c["SEND_SHORT"]):
+            if deff == "S" and not c["SEND_SHORT"]:
+                no("하락 방향(현물이라 안 보냄)")
                 continue
-            if self.cell_blocked(sid, mode, f["bucket"], be) or p < be or er < c["RET_EDGE"] / 2:
+            info = {"strat": s, "sid": sid, "mode": mode, "dir": deff, "p": p, "be": be, "er": er,
+                    "pattern": bp, "S": S, "T": T, "f": f, "tags": tags, "name": name}
+            if active and s != "패턴" and not (n >= c["STRAT_MIN_N"] and er < 0) and \
+                    (not self._watch or er > self._watch["er"]):
+                self._watch = dict(info, grade="관심", n=n)
+            if not active:
+                no("폐기된 전략(손해 확인)")
+                continue
+            if n < c["STRAT_MIN_N"]:
+                no("학습 표본 부족")
+                continue
+            if self.cell_blocked(sid, mode, f["bucket"], be):
+                no("이 시간대 성적 나쁨(차단)")
+                continue
+            if p < be:
+                no("적중률 < 손익분기")
+                continue
+            if er < c["RET_EDGE"] / 2:
+                no("예상 수익 부족")
                 continue
             grade = "강" if (p >= be + c["EDGE"] and er >= c["RET_EDGE"]) else "약"
             if grade == "약" and not c["SEND_WEAK"]:
+                no("약한 신호 꺼짐")
                 continue
             if s == "평균회귀" and p_pat is not None and p_pat < be:
+                no("패턴 근거 부족")
                 continue
             score = self.strat.sample(mkey) + (p - be) + er / 10 + (0.1 if grade == "강" else 0)
             if not best or score > best["score"]:
-                best = {"score": score, "strat": s, "sid": sid, "mode": mode, "dir": deff, "p": p, "be": be,
-                        "er": er, "pattern": bp, "S": S, "T": T, "f": f, "tags": tags, "grade": grade, "name": name}
+                best = dict(info, score=score, grade=grade)
         return best
 
     def learn(self, rec):
@@ -451,6 +485,17 @@ class LearnerBase:
                 or (s.endswith("하락") and self.state.get(s) == "역신호")]
 
     # 공통 명령어
+    def cmd_status(self):
+        out = ["🩺 상태: %s" % ("조정·사전 학습 중" if self.busy else ("발송 중지됨" if self.paused else "정상 작동"))]
+        out.append("마지막 분석: %s" % (self.last_scan.strftime("%m/%d %H:%M") if self.last_scan else "아직 없음"))
+        if self.why:
+            out.append("오늘 매수 후보를 안 보낸 이유:")
+            out += ["· %s %d번" % kv for kv in sorted(self.why.items(), key=lambda x: -x[1])[:6]]
+        else:
+            out.append("오늘은 아직 매수 조건에 걸린 종목이 없어요.")
+        out.append("매수로 이어지는 전략: " + (", ".join(self.buy_paths()) or "없음"))
+        return "\n".join(out)
+
     def cmd_strategy(self):
         out = ["🧠 전략 상태 (그림자 신호 · 평균 수익은 비용 반영)"]
         for sid in SIDS:
@@ -914,6 +959,8 @@ class CoinBot(LearnerBase):
         self.pending = rt.get("pending", [])
         self.day = rt.get("day") or self.state.get("_day")
         self.sent_today = rt.get("sent_today", 0)
+        self.watch_today = rt.get("watch_today", 0)
+        self.last_watch = {}
         self.last_sent = {k: datetime.fromisoformat(v) for k, v in rt.get("last_sent", {}).items()}
         self.paused = rt.get("paused", False)
         self.mr = dict(COIN_MR_DEFAULT)
@@ -930,7 +977,7 @@ class CoinBot(LearnerBase):
     def save(self):
         with self.lock:
             self._save_kv({"pending": self.pending, "day": self.day, "sent_today": self.sent_today,
-                           "last_sent": {k: v.isoformat() for k, v in self.last_sent.items()}, "paused": self.paused})
+                           "watch_today": self.watch_today, "last_sent": {k: v.isoformat() for k, v in self.last_sent.items()}, "paused": self.paused})
             self.last_save = time.time()
 
     def new_day(self, day):
@@ -943,7 +990,8 @@ class CoinBot(LearnerBase):
                 st.decay(CC["DAILY_DECAY"] ** gap)
         self.day = day
         self.state["_day"] = day
-        self.sent_today = 0
+        self.sent_today = self.watch_today = 0
+        self.why = {}
         if not self.learn_only and not self.simulate:
             self.save()
 
@@ -1053,7 +1101,8 @@ class CoinBot(LearnerBase):
             "진입 %s | 손절 %s(-%.1f%%) | 목표 %s(+%.1f%%)" % (coin_fmt(E), coin_fmt(stop), c["S"], coin_fmt(tgt), c["T"]),
             "⏱ 진입 조건: %s 이하일 때만 · %s까지만 · 최대 보유 %d시간" % (coin_fmt(cap), valid, CC["HORIZON_MIN"] // 60),
             "예상 적중률 %.0f%% (손익분기 %.0f%%) · 예상 평균 %+.1f%%%s" % (
-                c["p"] * 100, c["be"] * 100, c["er"], "" if c["grade"] == "강" else " — 약한 신호, 비중 작게"),
+                c["p"] * 100, c["be"] * 100, c["er"], {"강": "", "약": " — 약한 신호, 비중 작게"}.get(
+                    c["grade"], " — 학습 중(표본 %d), 비중 작게" % c.get("n", 0))),
             "전략: %s · %s" % (c["strat"], "정방향" if c["mode"] == "정" else "역신호 — '%s' 조건이 계속 반대로 가서 뒤집음" % c["sid"]),
         ]
         if c["strat"] == "평균회귀" and c["mode"] == "정":
@@ -1092,6 +1141,8 @@ class CoinBot(LearnerBase):
                 if bars and bars[-1]["t"] >= stale:
                     self.scan_symbol(code, bars, now)
             self.update_states()
+            if not self.learn_only:
+                self.last_scan = now
             if not self.learn_only and not self.simulate and time.time() - self.last_save > 300:
                 self.save()
 
@@ -1117,12 +1168,18 @@ class CoinBot(LearnerBase):
             return False
 
         best = self.decide(f, tags, coin_rules(f, self.mr), S, T, base, shadow_ok, self.data.name(code))
-        if self.learn_only or not best or self.paused or self.sent_today >= CC["MAX_SIGNALS_DAY"]:
+        if self.learn_only or self.paused:
             return
         if self._mins_since(self.last_sent, code, now) < CC["SYMBOL_COOLDOWN_MIN"]:
             return
-        best["code"] = code
-        self.send_signal(best, base, now)
+        if best and self.sent_today < CC["MAX_SIGNALS_DAY"]:
+            best["code"] = code
+            self.send_signal(best, base, now)
+            return
+        w = self._watch
+        if not best and w and CC["SEND_WATCH"] and self.sent_today < CC["MAX_SIGNALS_DAY"]:
+            w["code"] = code
+            self.send_signal(w, base, now)
 
     def send_signal(self, c, base, now):
         text, E, stop, tgt = self.signal_message(c)
@@ -1290,10 +1347,10 @@ class CoinBot(LearnerBase):
         today = [r for r in rows if r[5] == self.day]
         if today:
             out.append("오늘: " + summ(today))
-        for g in ("강", "약"):
+        for g, lab in (("강", "강한 신호"), ("약", "약한 신호"), ("관심", "학습 중 신호")):
             rs = [r for r in rows if (r[6] or "강") == g]
             if rs:
-                out.append("· %s한 신호: %s" % (g, summ(rs)))
+                out.append("· %s: %s" % (lab, summ(rs)))
         for sid in SIDS:
             rs = [r for r in rows if r[2] == sid]
             if rs:
@@ -2031,6 +2088,8 @@ class StockBot(LearnerBase):
                         st.decay(SC["DAILY_DECAY"])
                 self.day = today
             self.mbars = mb
+            if not self.learn_only:
+                self.why, self.last_scan = {}, self.data.now()
             uni = self.data.universe()
             bars_by = {c: self.data.daily(c) for c in set(uni) | {r["code"] for r in self.pending}}
             self.process_pending(bars_by, today)
@@ -2282,7 +2341,7 @@ class Hub:
             return ("통합 신호봇 %s (켜진 시장: %s)\n"
                     "/stats 적중 통계  /today 오늘·최근 신호\n/strategy 전략 상태  /flip 역신호 현황\n"
                     "/patterns 매수 상위 패턴  /blocked 차단된 칸\n/pause · /resume 발송 중지·재개\n"
-                    "/run 주식 지금 바로 분석  /retune 과매도 조건 재조정 + 재학습\n"
+                    "/status 작동 상태·안 보낸 이유\n/run 주식 지금 바로 분석  /retune 과매도 조건 재조정 + 재학습\n"
                     "뒤에 시장 이름을 붙이면 그 시장만: /stats 코인, /run 국내, /retune 미국"
                     % (VERSION, ", ".join(b.label for b in self.bots.values())))
         if cmd in ("/pause", "/resume"):
@@ -2297,7 +2356,7 @@ class Hub:
                 fn = b.run_day if cmd == "/run" else b.retune
                 threading.Thread(target=self._bg, args=(b, fn), daemon=True).start()
             return "%s 시작했어요: %s" % ("분석" if cmd == "/run" else "재조정 (몇 분 걸려요)", names)
-        fn = {"/stats": "cmd_stats", "/today": "cmd_today", "/strategy": "cmd_strategy", "/flip": "cmd_flip",
+        fn = {"/status": "cmd_status", "/stats": "cmd_stats", "/today": "cmd_today", "/strategy": "cmd_strategy", "/flip": "cmd_flip",
               "/patterns": "cmd_patterns", "/blocked": "cmd_blocked"}.get(cmd)
         if not fn:
             return "모르는 명령어예요. /help 를 확인하세요."
