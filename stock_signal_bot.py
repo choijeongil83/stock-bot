@@ -33,7 +33,7 @@ except ImportError:
 #   텔레그램 발송 큐(재시도·429 대기·HTML 오류 시 일반 텍스트 재전송·긴 메시지 분할)
 #   상태 명령 /상태 /시장 /보류 /학습 /테스트, 수집 연속 실패·복구 알림, 매일 08:30 상태 보고
 # ============================================================
-VERSION = "SIGNAL-V1.5-TOP50"
+VERSION = "SIGNAL-V1.5.1-TOP50"
 app = Flask(__name__)
 UTC = timezone.utc
 KST = ZoneInfo("Asia/Seoul")
@@ -41,7 +41,7 @@ NYT = ZoneInfo("America/New_York")
 
 # --- 기본 인프라 ---
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
-CHAT_ID = os.getenv("CHAT_ID", "")
+CHAT_ID = os.getenv("CHAT_ID", "").strip()        # 비어 있으면 처음 명령을 보낸 채팅방을 자동 등록 (V1.5.1)
 PORT = int(os.getenv("PORT", "10000"))
 DB_PATH = os.getenv("DB_PATH", "quant_signal_v1_4.db")          # 기존 학습 기록 그대로 이어 씀
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL_SECONDS", "900"))
@@ -1229,7 +1229,10 @@ def _split_msg(text: str, limit: int = 3800) -> list:
 
 def send_telegram(message: str) -> bool:
     """큐에 넣고 바로 반환 (발송은 전용 스레드가 재시도하며 처리)"""
-    if not TELEGRAM_TOKEN or not CHAT_ID:
+    if not TELEGRAM_TOKEN:
+        return False
+    if not CHAT_ID:
+        TG_STATS["no_chat"] = TG_STATS.get("no_chat", 0) + 1     # 채팅방 미등록으로 못 보낸 알림
         return False
     ok = True
     for part in _split_msg(message):
@@ -1325,6 +1328,8 @@ def build_status_reply() -> str:
         f"• 스캔: {STATE['scan_count']}회 · 마지막 {_ago(STATE['last_scan_kst'])} · 다음 {nxt_txt}",
         f"• 텔레그램: 발송 {TG_STATS['sent']} · 실패 {TG_STATS['failed']} · 대기 {TG_Q.qsize()} · 명령 수신 {tg_ok}",
         f"• 한국투자 API 토큰: {kis}",
+        f"• 알림 채팅방: {CHAT_ID or '⚠️ 미등록 (아무 명령이나 보내면 자동 등록)'}"
+        + (f" · 미등록 중 못 보낸 알림 {TG_STATS['no_chat']}건" if TG_STATS.get("no_chat") else ""),
         "",
     ]
     for v in VENUES:
@@ -1460,10 +1465,32 @@ HELP_TXT = ("🧭 <b>명령어</b>\n"
             "• /테스트 — 알림 수신 테스트")
 
 
+def register_chat(cid: str):
+    """CHAT_ID 환경변수가 비어 있을 때: 처음 명령을 보낸 채팅방을 알림 수신방으로 등록·저장"""
+    global CHAT_ID
+    CHAT_ID = str(cid)
+    try:
+        state_set("chat_id", CHAT_ID)
+    except Exception as e:
+        note_error("채팅방 저장", e)
+    missed = TG_STATS.get("no_chat", 0)
+    send_telegram(f"✅ 이 채팅방을 알림 수신방으로 등록했습니다 (ID {CHAT_ID}).\n"
+                  + (f"등록 전 못 보낸 알림 {missed}건은 /추적 에서 확인하세요.\n" if missed else "")
+                  + "Render 환경변수 CHAT_ID에 이 번호를 넣어두면 더 확실합니다.")
+
+
+def load_chat_id():
+    global CHAT_ID
+    if not CHAT_ID:
+        saved = state_get("chat_id")
+        if saved:
+            CHAT_ID = saved
+
+
 def telegram_command_loop():
     offset = 0
     if TELEGRAM_TOKEN:
-        try:
+        try:                                             # 웹훅이 걸려 있으면 명령 수신이 안 되므로 해제
             requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteWebhook", timeout=10)
         except Exception:
             pass
@@ -1472,60 +1499,53 @@ def telegram_command_loop():
             time.sleep(10)
             continue
         try:
-            r = requests.get(
-                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
-                params={"offset": offset, "timeout": 20, "allowed_updates": '["message"]'},
-                timeout=30,
-            )
+            r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
+                             params={"offset": offset, "timeout": 25, "allowed_updates": '["message"]'}, timeout=35)
             if r.status_code == 409:
                 TG_STATS["poll_err"] = "409: 같은 토큰으로 다른 봇 인스턴스가 실행 중"
                 note_error("텔레그램 수신", TG_STATS["poll_err"])
                 time.sleep(30)
                 continue
             if not r.ok:
-                TG_STATS["poll_err"] = f"{r.status_code} {r.text[:120]}"
+                TG_STATS["poll_err"] = f"{r.status_code}"
                 time.sleep(5)
                 continue
             TG_STATS["poll_ok"] = "정상"
-            TG_STATS["poll_err"] = None
             for upd in r.json().get("result", []):
                 offset = upd["update_id"] + 1
                 msg = upd.get("message") or {}
-                chat_id = str((msg.get("chat") or {}).get("id", ""))
+                cid = str(msg.get("chat", {}).get("id", ""))
+                if not CHAT_ID and cid:
+                    register_chat(cid)
+                if cid != str(CHAT_ID):
+                    continue
                 text = (msg.get("text") or "").strip()
-                if not chat_id or not text:
+                if not text:
                     continue
                 cmd = text.split()[0].lower().split("@")[0]
                 try:
                     if cmd in ("/상태", "/status", "/health"):
-                        reply = build_status_reply()
+                        send_telegram(build_status_reply())
                     elif cmd in ("/시장", "/market"):
-                        reply = build_market_reply()
+                        send_telegram(build_market_reply())
                     elif cmd in ("/추적", "/open"):
-                        reply = build_open_reply()
+                        send_telegram(build_open_reply())
                     elif cmd in ("/성적", "/perf"):
-                        reply = build_perf_reply()
+                        send_telegram(build_perf_reply())
                     elif cmd in ("/보류", "/block"):
-                        reply = build_block_reply()
+                        send_telegram(build_block_reply())
                     elif cmd in ("/학습", "/learn"):
-                        reply = build_learn_reply()
+                        send_telegram(build_learn_reply())
                     elif cmd in ("/테스트", "/test"):
-                        reply = f"🔔 알림 테스트 정상 ({datetime.now(KST).strftime('%H:%M:%S')})"
+                        send_telegram(f"🔔 알림 테스트 정상 ({datetime.now(KST).strftime('%H:%M:%S')})\n발송 대기 {TG_Q.qsize()}건 · 누적 발송 {TG_STATS['sent']}건")
                     elif cmd in ("/도움", "/help", "/start"):
-                        reply = HELP_TXT
-                    else:
-                        continue
-                    requests.post(
-                        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-                        json={"chat_id": chat_id, "text": reply, "parse_mode": "HTML", "disable_web_page_preview": True},
-                        timeout=15,
-                    )
+                        send_telegram(HELP_TXT)
                 except Exception as e:
                     note_error("명령 처리", e)
+                    send_telegram(f"⚠️ 명령 처리 중 오류: {html.escape(str(e)[:200])}")
         except Exception as e:
             TG_STATS["poll_err"] = str(e)[:150]
             time.sleep(5)
-
 
 
 def build_signal_message(sig: dict) -> str:
@@ -1826,36 +1846,9 @@ def start_background():
 
 
 init_db()
+load_chat_id()
 load_feat_model()
 start_background()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
-def _ping_tg_loop():
-    import os, time, threading, requests
-    tok = os.getenv("TELEGRAM_TOKEN", "").strip()
-    if not tok:
-        return
-    offset = 0
-    while True:
-        try:
-            res = requests.get(
-                f"https://api.telegram.org/bot{tok}/getUpdates",
-                params={"offset": offset, "timeout": 10},
-                timeout=20,
-            ).json()
-            for item in res.get("result", []):
-                offset = item["update_id"] + 1
-                m = item.get("message") or {}
-                cid = (m.get("chat") or {}).get("id")
-                txt = (m.get("text") or "").strip()
-                if cid and txt in ("/상태", "/status", "/start", "/help"):
-                    requests.post(
-                        f"https://api.telegram.org/bot{tok}/sendMessage",
-                        json={"chat_id": cid, "text": f"OK ({txt})"},
-                        timeout=10,
-                    )
-        except Exception:
-            time.sleep(3)
-
-threading.Thread(target=_ping_tg_loop, daemon=True).start()
