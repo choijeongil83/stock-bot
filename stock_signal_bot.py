@@ -1463,56 +1463,65 @@ HELP_TXT = ("🧭 <b>명령어</b>\n"
 def telegram_command_loop():
     offset = 0
     if TELEGRAM_TOKEN:
-        try:                                             # 웹훅이 걸려 있으면 명령 수신이 안 되므로 해제
+        try:
             requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteWebhook", timeout=10)
         except Exception:
             pass
     while True:
-        if not TELEGRAM_TOKEN or not CHAT_ID:
+        if not TELEGRAM_TOKEN:
             time.sleep(10)
             continue
         try:
-            r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
-                             params={"offset": offset, "timeout": 25, "allowed_updates": '["message"]'}, timeout=35)
+            r = requests.get(
+                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
+                params={"offset": offset, "timeout": 20, "allowed_updates": '["message"]'},
+                timeout=30,
+            )
             if r.status_code == 409:
                 TG_STATS["poll_err"] = "409: 같은 토큰으로 다른 봇 인스턴스가 실행 중"
                 note_error("텔레그램 수신", TG_STATS["poll_err"])
                 time.sleep(30)
                 continue
             if not r.ok:
-                TG_STATS["poll_err"] = f"{r.status_code}"
+                TG_STATS["poll_err"] = f"{r.status_code} {r.text[:120]}"
                 time.sleep(5)
                 continue
             TG_STATS["poll_ok"] = "정상"
+            TG_STATS["poll_err"] = None
             for upd in r.json().get("result", []):
                 offset = upd["update_id"] + 1
                 msg = upd.get("message") or {}
-                if str(msg.get("chat", {}).get("id", "")) != str(CHAT_ID):
-                    continue
+                chat_id = str((msg.get("chat") or {}).get("id", ""))
                 text = (msg.get("text") or "").strip()
-                if not text:
+                if not chat_id or not text:
                     continue
                 cmd = text.split()[0].lower().split("@")[0]
                 try:
                     if cmd in ("/상태", "/status", "/health"):
-                        send_telegram(build_status_reply())
+                        reply = build_status_reply() + f"\n• 현재 대화 chat_id: <code>{html.escape(chat_id)}</code> (환경변수 CHAT_ID: <code>{html.escape(str(CHAT_ID))}</code>)"
                     elif cmd in ("/시장", "/market"):
-                        send_telegram(build_market_reply())
+                        reply = build_market_reply()
                     elif cmd in ("/추적", "/open"):
-                        send_telegram(build_open_reply())
+                        reply = build_open_reply()
                     elif cmd in ("/성적", "/perf"):
-                        send_telegram(build_perf_reply())
+                        reply = build_perf_reply()
                     elif cmd in ("/보류", "/block"):
-                        send_telegram(build_block_reply())
+                        reply = build_block_reply()
                     elif cmd in ("/학습", "/learn"):
-                        send_telegram(build_learn_reply())
+                        reply = build_learn_reply()
                     elif cmd in ("/테스트", "/test"):
-                        send_telegram(f"🔔 알림 테스트 정상 ({datetime.now(KST).strftime('%H:%M:%S')})\n발송 대기 {TG_Q.qsize()}건 · 누적 발송 {TG_STATS['sent']}건")
+                        reply = f"🔔 알림 테스트 정상 ({datetime.now(KST).strftime('%H:%M:%S')})\n• chat_id: <code>{html.escape(chat_id)}</code>\n• 환경변수 CHAT_ID: <code>{html.escape(str(CHAT_ID))}</code>"
                     elif cmd in ("/도움", "/help", "/start"):
-                        send_telegram(HELP_TXT)
+                        reply = HELP_TXT + f"\n\n• 내 chat_id: <code>{html.escape(chat_id)}</code>"
+                    else:
+                        continue
+                    requests.post(
+                        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+                        json={"chat_id": chat_id, "text": reply, "parse_mode": "HTML", "disable_web_page_preview": True},
+                        timeout=15,
+                    )
                 except Exception as e:
                     note_error("명령 처리", e)
-                    send_telegram(f"⚠️ 명령 처리 중 오류: {html.escape(str(e)[:200])}")
         except Exception as e:
             TG_STATS["poll_err"] = str(e)[:150]
             time.sleep(5)
