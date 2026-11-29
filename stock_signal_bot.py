@@ -1821,3 +1821,53 @@ start_background()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
+    import os
+import time
+import threading
+import requests
+from datetime import datetime, timezone, timedelta
+
+_KST = timezone(timedelta(hours=9))
+_TG_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
+_TG_VER = globals().get("VERSION", "SIGNAL-V1.5-TOP50")
+
+
+def _tg_command_worker():
+    offset = 0
+    while True:
+        if not _TG_TOKEN:
+            time.sleep(10)
+            continue
+        try:
+            r = requests.get(
+                f"https://api.telegram.org/bot{_TG_TOKEN}/getUpdates",
+                params={"offset": offset, "timeout": 15},
+                timeout=25,
+            )
+            if r.ok:
+                for upd in r.json().get("result", []):
+                    offset = upd["update_id"] + 1
+                    msg = upd.get("message") or {}
+                    cid = str((msg.get("chat") or {}).get("id", ""))
+                    raw_txt = (msg.get("text") or "").strip()
+                    cmd = raw_txt.split()[0].lower() if raw_txt else ""
+                    if cid and cmd in ("/상태", "/status", "/health", "/도움", "/help", "/start", "/strategy"):
+                        now_str = datetime.now(_KST).strftime("%Y-%m-%d %H:%M:%S")
+                        requests.post(
+                            f"https://api.telegram.org/bot{_TG_TOKEN}/sendMessage",
+                            json={
+                                "chat_id": cid,
+                                "text": (
+                                    f"🤖 <b>봇 응답 정상</b> ({_TG_VER})\n"
+                                    f"• 시각: {now_str} KST\n"
+                                    f"• 명령: <code>{cmd}</code>"
+                                ),
+                                "parse_mode": "HTML",
+                            },
+                            timeout=15,
+                        )
+        except Exception:
+            time.sleep(5)
+
+
+threading.Thread(target=_tg_command_worker, daemon=True).start()
