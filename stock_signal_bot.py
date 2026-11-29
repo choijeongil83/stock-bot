@@ -1498,7 +1498,7 @@ def telegram_command_loop():
                 cmd = text.split()[0].lower().split("@")[0]
                 try:
                     if cmd in ("/상태", "/status", "/health"):
-                        reply = build_status_reply() + f"\n• 현재 대화 chat_id: <code>{html.escape(chat_id)}</code> (환경변수 CHAT_ID: <code>{html.escape(str(CHAT_ID))}</code>)"
+                        reply = build_status_reply()
                     elif cmd in ("/시장", "/market"):
                         reply = build_market_reply()
                     elif cmd in ("/추적", "/open"):
@@ -1510,9 +1510,9 @@ def telegram_command_loop():
                     elif cmd in ("/학습", "/learn"):
                         reply = build_learn_reply()
                     elif cmd in ("/테스트", "/test"):
-                        reply = f"🔔 알림 테스트 정상 ({datetime.now(KST).strftime('%H:%M:%S')})\n• chat_id: <code>{html.escape(chat_id)}</code>\n• 환경변수 CHAT_ID: <code>{html.escape(str(CHAT_ID))}</code>"
+                        reply = f"🔔 알림 테스트 정상 ({datetime.now(KST).strftime('%H:%M:%S')})"
                     elif cmd in ("/도움", "/help", "/start"):
-                        reply = HELP_TXT + f"\n\n• 내 chat_id: <code>{html.escape(chat_id)}</code>"
+                        reply = HELP_TXT
                     else:
                         continue
                     requests.post(
@@ -1525,6 +1525,7 @@ def telegram_command_loop():
         except Exception as e:
             TG_STATS["poll_err"] = str(e)[:150]
             time.sleep(5)
+
 
 
 def build_signal_message(sig: dict) -> str:
