@@ -12,9 +12,9 @@ except ImportError:
     ccxt = None
 
 # ============================================================
-# QUANT SIGNAL BOT V1.3 (10% 목표 스윙 수동매매 + 텔레그램 명령어 조회)
+# QUANT SIGNAL BOT V1.4 (업비트 25 + 국내 상위 50 + 미국 상위 50)
 # ============================================================
-VERSION = "SIGNAL-V1.3-SWING"
+VERSION = "SIGNAL-V1.4-TOP50"
 app = Flask(__name__)
 UTC = timezone.utc
 KST = ZoneInfo("Asia/Seoul")
@@ -23,7 +23,7 @@ KST = ZoneInfo("Asia/Seoul")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 CHAT_ID = os.getenv("CHAT_ID", "")
 PORT = int(os.getenv("PORT", "10000"))
-DB_PATH = os.getenv("DB_PATH", "quant_signal_v1_3.db")
+DB_PATH = os.getenv("DB_PATH", "quant_signal_v1_4.db")
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL_SECONDS", "900"))   # 15분마다 스캔
 TIMEFRAME = os.getenv("TIMEFRAME", "1h")                         # 1시간봉 기준
 
@@ -33,13 +33,13 @@ MAX_DROP_PCT = float(os.getenv("MAX_DROP_PCT", "0.020"))         # 기준가 대
 SIGNAL_VALID_MINS = int(os.getenv("SIGNAL_VALID_MINS", "60"))    # 알림 발송 후 60분 이내만 진입 유효
 SL_COOLDOWN_HOURS = int(os.getenv("SL_COOLDOWN_HOURS", "12"))    # 손절 발생한 종목은 12시간 동안 재진입 금지
 
-# --- 활성 시장 및 감시 종목 설정 ---
+# --- 시장별 상위 거래대금 종목 수 설정 ---
 SUPPORTED_VENUES = ("upbit", "kr_stock", "us_stock")
 VENUES = [v.strip() for v in os.getenv("VENUES", "upbit,kr_stock,us_stock").split(",") if v.strip() in SUPPORTED_VENUES]
-CRYPTO_TOP_N = int(os.getenv("CRYPTO_TOP_N", "25"))
+CRYPTO_TOP_N = int(os.getenv("CRYPTO_TOP_N", "25"))              # 업비트 거래대금 상위 25개
+KR_TOP_N = int(os.getenv("KR_TOP_N", "50"))                      # 국내주식 거래대금 상위 50개
+US_TOP_N = int(os.getenv("US_TOP_N", "50"))                      # 미국주식 거래대금 상위 50개
 
-KR_SYMBOLS = [s.strip() for s in os.getenv("KR_SYMBOLS", "005930,000660,035420,035720,005380,000270,068270,105560,055550,373220").split(",") if s.strip()]
-US_SYMBOLS = [s.strip() for s in os.getenv("US_SYMBOLS", "AAPL,MSFT,NVDA,AMZN,META,GOOGL,TSLA,AMD,AVGO,QQQ,SPY,TQQQ,SOXL").split(",") if s.strip()]
 KR_BENCHMARK = os.getenv("KR_BENCHMARK", "069500")               # KODEX 200
 US_BENCHMARK = os.getenv("US_BENCHMARK", "SPY")
 
@@ -77,6 +77,44 @@ TUNE_Z = float(os.getenv("TUNE_Z", "1.8"))
 TUNE_MARGIN = float(os.getenv("TUNE_MARGIN", "0.02"))
 PERF_DAYS = int(os.getenv("PERF_DAYS", "90"))
 
+# --- 모의투자(KIS_MOCK=1) 또는 랭킹 API 제한 시 사용하는 국내·미국 거래대금 핵심 50종목 ---
+KR_FALLBACK_TOP50 = [
+    ("005930", "삼성전자"), ("000660", "SK하이닉스"), ("373220", "LG에너지솔루션"),
+    ("207940", "삼성바이오로직스"), ("005380", "현대차"), ("000270", "기아"),
+    ("068270", "셀트리온"), ("105560", "KB금융"), ("055550", "신한지주"),
+    ("035420", "NAVER"), ("035720", "카카오"), ("005490", "POSCO홀딩스"),
+    ("012330", "현대모비스"), ("028260", "삼성물산"), ("066570", "LG전자"),
+    ("003670", "포스코퓨처엠"), ("086520", "에코프로"), ("247540", "에코프로비엠"),
+    ("196170", "알테오젠"), ("042700", "한미반도체"), ("012450", "한화에어로스페이스"),
+    ("042660", "한화오션"), ("329180", "HD현대중공업"), ("010140", "삼성중공업"),
+    ("267260", "HD현대일렉트릭"), ("009540", "HD한국조선해양"), ("034020", "두산에너빌리티"),
+    ("000100", "유한양행"), ("259960", "크래프톤"), ("015760", "한국전력"),
+    ("032830", "삼성생명"), ("086790", "하나금융지주"), ("316140", "우리금융지주"),
+    ("138040", "메리츠금융지주"), ("003550", "LG"), ("051910", "LG화학"),
+    ("006400", "삼성SDI"), ("096770", "SK이노베이션"), ("017670", "SK텔레콤"),
+    ("030200", "KT"), ("018260", "삼성에스디에스"), ("009150", "삼성전기"),
+    ("011070", "LG이노텍"), ("047810", "한국항공우주"), ("079550", "LIG넥스원"),
+    ("272210", "한화시스템"), ("005935", "삼성전자우"), ("122630", "KODEX 레버리지"),
+    ("233740", "KODEX 코스닥150레버리지"), ("252670", "KODEX 200선물인버스2X"),
+]
+
+US_FALLBACK_TOP50 = [
+    ("NVDA", "NAS"), ("TSLA", "NAS"), ("AAPL", "NAS"), ("MSFT", "NAS"), ("AMZN", "NAS"),
+    ("META", "NAS"), ("GOOGL", "NAS"), ("AVGO", "NAS"), ("AMD", "NAS"), ("PLTR", "NAS"),
+    ("MSTR", "NAS"), ("COIN", "NAS"), ("NFLX", "NAS"), ("MU", "NAS"), ("QCOM", "NAS"),
+    ("INTC", "NAS"), ("ARM", "NAS"), ("SMCI", "NAS"), ("CRWD", "NAS"), ("PANW", "NAS"),
+    ("APP", "NAS"), ("HOOD", "NAS"), ("SOFI", "NAS"), ("MARA", "NAS"), ("RIVN", "NAS"),
+    ("JPM", "NYS"), ("BAC", "NYS"), ("WMT", "NYS"), ("LLY", "NYS"), ("UNH", "NYS"),
+    ("V", "NYS"), ("MA", "NYS"), ("XOM", "NYS"), ("ORCL", "NYS"), ("CRM", "NYS"),
+    ("UBER", "NYS"), ("SHOP", "NYS"), ("SNOW", "NYS"), ("GE", "NYS"), ("BA", "NYS"),
+    ("DIS", "NYS"), ("TSM", "NYS"), ("NVO", "NYS"), ("BABA", "NYS"), ("SPY", "AMS"),
+    ("QQQ", "NAS"), ("TQQQ", "NAS"), ("SOXL", "AMS"), ("IWM", "AMS"), ("IBIT", "NAS"),
+]
+
+SYMBOL_NAMES = {("kr_stock", code): name for code, name in KR_FALLBACK_TOP50}
+SYMBOL_NAMES[("kr_stock", "069500")] = "KODEX 200"
+US_EXCD_CACHE = {sym: excd for sym, excd in US_FALLBACK_TOP50}
+
 VENUE_META = {
     "upbit": ("🇰🇷🪙", "업비트"),
     "kr_stock": ("🇰🇷📈", "국내주식"),
@@ -90,7 +128,7 @@ SETUP_NAME = {
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("quant-signal")
 http_session = requests.Session()
-http_session.headers.update({"User-Agent": "QuantSignal/1.3"})
+http_session.headers.update({"User-Agent": "QuantSignal/1.4"})
 
 _db_lock = threading.RLock()
 _started = False
@@ -98,6 +136,13 @@ LAST_SCAN = {}
 CAL_CACHE = {"ts": 0.0, "data": {}}
 TUNER = {"loaded": False, "block": {}}
 LAST_SUMMARY_TS = 0.0
+
+
+def fmt_symbol(venue: str, symbol: str) -> str:
+    name = SYMBOL_NAMES.get((venue, symbol))
+    if name and name != symbol:
+        return f"{name}({symbol})"
+    return symbol
 
 
 def fmt_price(venue: str, price: float) -> str:
@@ -213,7 +258,7 @@ def is_in_sl_cooldown(venue: str, symbol: str) -> bool:
 
 
 # ============================================================
-# 2. 시세 수집 어댑터 (Upbit / KIS 국내·미국주식)
+# 2. 시세 수집 어댑터 (Upbit 상위25 / KIS 국내·미국 거래대금 상위50)
 # ============================================================
 class UpbitAdapter:
     venue = "upbit"
@@ -263,7 +308,7 @@ class UpbitAdapter:
 
 
 class KISAdapter:
-    """한국투자증권 OpenAPI 시세 조회 어댑터 (국내주식 & 미국주식)"""
+    """한국투자증권 OpenAPI 시세 & 거래대금 상위 50종목 조회 어댑터"""
 
     def __init__(self, venue: str):
         self.venue = venue
@@ -279,11 +324,6 @@ class KISAdapter:
         if 1 <= wd <= 5 and hm <= 550:
             return True
         return False
-
-    def get_symbols(self) -> list[str]:
-        if self.venue == "kr_stock":
-            return list(dict.fromkeys(KR_SYMBOLS + [KR_BENCHMARK]))
-        return list(dict.fromkeys(US_SYMBOLS + [US_BENCHMARK]))
 
     def _get_token(self) -> str | None:
         if not KIS_APP_KEY or not KIS_APP_SECRET:
@@ -325,6 +365,91 @@ class KISAdapter:
             "tr_id": tr_id,
         }
 
+    def get_symbols(self) -> list[str]:
+        if self.venue == "kr_stock":
+            return self._get_kr_top_symbols()
+        return self._get_us_top_symbols()
+
+    def _get_kr_top_symbols(self) -> list[str]:
+        ranked = []
+        if not KIS_MOCK:
+            hdr = self._headers("FHPST01710000")
+            if hdr:
+                for mkt_code in ("0001", "1001"):  # 코스피 상위 30 + 코스닥 상위 30
+                    try:
+                        params = {
+                            "FID_COND_MRKT_DIV_CODE": "J",
+                            "FID_COND_SCR_DIV_CODE": "20171",
+                            "FID_INPUT_ISCD": mkt_code,
+                            "FID_DIV_CLS_CODE": "0",
+                            "FID_BLNG_CLS_CODE": "3",  # 3 = 거래대금순
+                            "FID_TRGT_CLS_CODE": "111111111",
+                            "FID_TRGT_EXLS_CLS_CODE": "000000",
+                            "FID_INPUT_PRICE_1": "",
+                            "FID_INPUT_PRICE_2": "",
+                            "FID_VOL_CNT": "",
+                            "FID_INPUT_DATE_1": "",
+                        }
+                        r = http_session.get(
+                            f"{self.base_url}/uapi/domestic-stock/v1/quotations/volume-rank",
+                            headers=hdr, params=params, timeout=12
+                        )
+                        if r.ok:
+                            for it in (r.json().get("output") or []):
+                                code = (it.get("mksc_shrn_iscd") or "").strip()
+                                name = (it.get("hts_kor_isnm") or "").strip()
+                                val = float(it.get("acml_tr_pbmn") or 0.0)
+                                if len(code) == 6 and code.isdigit():
+                                    if name:
+                                        SYMBOL_NAMES[("kr_stock", code)] = name
+                                    ranked.append((code, val))
+                        time.sleep(0.15)
+                    except Exception as e:
+                        logger.warning("KR volume-rank fetch error: %s", e)
+
+        if ranked:
+            dedup = {}
+            for code, val in ranked:
+                dedup[code] = max(dedup.get(code, 0.0), val)
+            top = [c for c, _ in sorted(dedup.items(), key=lambda x: -x[1])[:KR_TOP_N]]
+        else:
+            top = [code for code, _ in KR_FALLBACK_TOP50[:KR_TOP_N]]
+
+        return list(dict.fromkeys(top + [KR_BENCHMARK]))
+
+    def _get_us_top_symbols(self) -> list[str]:
+        ranked = []
+        if not KIS_MOCK:
+            hdr = self._headers("HHDFS76321001")
+            if hdr:
+                for excd in ("NAS", "NYS"):
+                    try:
+                        params = {"AUTH": "", "EXCD": excd, "NDAY": "0", "VOL_RANG": "0", "PRC1": "", "PRC2": ""}
+                        r = http_session.get(
+                            f"{self.base_url}/uapi/overseas-stock/v1/ranking/trade-pbmn",
+                            headers=hdr, params=params, timeout=12
+                        )
+                        if r.ok:
+                            for it in (r.json().get("output2") or []):
+                                sym = (it.get("symb") or "").strip().upper()
+                                tamt = float(it.get("tamt") or 0.0)
+                                if sym and sym.isalpha() and len(sym) <= 5:
+                                    US_EXCD_CACHE[sym] = excd
+                                    ranked.append((sym, tamt))
+                        time.sleep(0.15)
+                    except Exception as e:
+                        logger.warning("US trade-pbmn fetch error: %s", e)
+
+        if ranked:
+            dedup = {}
+            for sym, val in ranked:
+                dedup[sym] = max(dedup.get(sym, 0.0), val)
+            top = [s for s, _ in sorted(dedup.items(), key=lambda x: -x[1])[:US_TOP_N]]
+        else:
+            top = [sym for sym, _ in US_FALLBACK_TOP50[:US_TOP_N]]
+
+        return list(dict.fromkeys(top + [US_BENCHMARK]))
+
     def fetch_live_price(self, symbol: str) -> float | None:
         try:
             if self.venue == "kr_stock":
@@ -343,7 +468,9 @@ class KISAdapter:
                 hdr = self._headers("HHDFS00000300")
                 if not hdr:
                     return None
-                for excd in ("NAS", "NYS", "AMS"):
+                cached_ex = US_EXCD_CACHE.get(symbol)
+                ex_list = [cached_ex] + [e for e in ("NAS", "NYS", "AMS") if e != cached_ex] if cached_ex else ["NAS", "NYS", "AMS"]
+                for excd in ex_list:
                     r = http_session.get(
                         f"{self.base_url}/uapi/overseas-price/v1/quotations/price",
                         headers=hdr,
@@ -352,6 +479,7 @@ class KISAdapter:
                     )
                     p = float(r.json().get("output", {}).get("last") or 0.0)
                     if p > 0:
+                        US_EXCD_CACHE[symbol] = excd
                         return p
         except Exception:
             pass
@@ -397,7 +525,9 @@ class KISAdapter:
         hdr = self._headers("HHDFS76950200")
         if not hdr:
             return []
-        for excd in ("NAS", "NYS", "AMS"):
+        cached_ex = US_EXCD_CACHE.get(symbol)
+        ex_list = [cached_ex] + [e for e in ("NAS", "NYS", "AMS") if e != cached_ex] if cached_ex else ["NAS", "NYS", "AMS"]
+        for excd in ex_list:
             params = {"AUTH": "", "EXCD": excd, "SYMB": symbol, "NMIN": "60", "PINC": "1", "NEXT": "", "NREC": "120", "FILL": "", "KEYB": ""}
             r = http_session.get(f"{self.base_url}/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice", headers=hdr, params=params, timeout=15)
             if r.status_code != 200:
@@ -405,6 +535,7 @@ class KISAdapter:
             items = r.json().get("output2") or []
             if not items:
                 continue
+            US_EXCD_CACHE[symbol] = excd
             out = []
             for it in reversed(items):
                 d, t = it.get("kymd", ""), it.get("khms", "")
@@ -751,6 +882,7 @@ def grade_all_open():
                     (exit_ts, exit_price, round(net_ret, 5), res, now_iso, round(brier, 5), sig_id),
                 )
             icon, vname = VENUE_META.get(venue, ("", venue))
+            disp_sym = fmt_symbol(venue, symbol)
             if res == "W":
                 res_txt = "✅ +10% 목표 익절 도달"
                 cd_note = ""
@@ -759,7 +891,7 @@ def grade_all_open():
                 cd_note = f"\n• 보호조치: 동일 종목 <b>{SL_COOLDOWN_HOURS}시간 재진입 쿨다운</b> 적용"
             send_telegram(
                 f"📢 <b>스윙 시그널 최종 추적 결과</b>\n"
-                f"{icon} {vname} · <b>{html.escape(symbol)}</b>\n"
+                f"{icon} {vname} · <b>{html.escape(disp_sym)}</b>\n"
                 f"• 전략: {SETUP_NAME.get(setup, setup)}\n"
                 f"• 결과: <b>{res_txt}</b> ({net_ret*100:+.2f}% 수수료 차감)\n"
                 f"• 포착가 {fmt_price(venue, entry_price)} → 도달가 {fmt_price(venue, exit_price)}"
@@ -803,7 +935,7 @@ def build_status_reply() -> str:
         f"• 직전 스캔 결과: 후보 {cand_n}건 → 알림 발송 {sent_n}건\n"
         f"• 현재 추적 중 시그널: <b>{open_n}건</b>\n"
         f"• 누적 AI 학습 표본: {sh_n}건 (보류 전략 {blocked_n}개)\n"
-        f"• 감시 시장: {', '.join(VENUE_META[v][1] for v in VENUES)}"
+        f"• 감시 범위: 업비트 상위{CRYPTO_TOP_N} · 국내 상위{KR_TOP_N} · 미국 상위{US_TOP_N}"
     )
 
 
@@ -814,12 +946,13 @@ def build_open_reply() -> str:
                FROM signals WHERE status='OPEN' ORDER BY entry_ts DESC LIMIT 10"""
         ).fetchall()
     if not rows:
-        return "📭 현재 추적 중인 진행 시그널이 없습니다.\n15분마다 조건에 맞는 10% 스윙 타점을 감시하고 있습니다."
+        return "📭 현재 추적 중인 진행 시그널이 없습니다.\n15분마다 거래대금 상위 종목의 10% 스윙 타점을 감시하고 있습니다."
     lines = [f"📡 <b>현재 추적 중인 시그널 ({len(rows)}건)</b>\n"]
     for v, sym, st, ep, tp1, tp, sl in rows:
-        icon, vname = VENUE_META.get(v, ("", v))
+        icon, _ = VENUE_META.get(v, ("", v))
+        disp_sym = fmt_symbol(v, sym)
         lines.append(
-            f"{icon} <b>{html.escape(sym)}</b> ({SETUP_NAME.get(st, st)})\n"
+            f"{icon} <b>{html.escape(disp_sym)}</b> ({SETUP_NAME.get(st, st)})\n"
             f"  진입 {fmt_price(v, ep)} | 1차 {fmt_price(v, tp1 or ep*1.05)} | 목표 {fmt_price(v, tp)} | 손절 {fmt_price(v, sl)}"
         )
     return "\n".join(lines)
@@ -845,7 +978,6 @@ def build_perf_reply() -> str:
 
 
 def telegram_command_loop():
-    """텔레그램 채팅창에서 보낸 명령어(/상태, /추적, /성적, /도움) 실시간 응답"""
     offset = 0
     while True:
         if not TELEGRAM_TOKEN or not CHAT_ID:
@@ -891,13 +1023,14 @@ def telegram_command_loop():
 def build_signal_message(sig: dict) -> str:
     v = sig["venue"]
     icon, vname = VENUE_META.get(v, ("", v))
+    disp_sym = fmt_symbol(v, sig["symbol"])
     hol = sig["holistic"]
     f = sig["feat"]
     pros = " / ".join(hol["pros"][:3]) if hol["pros"] else "기본 조건 충족"
     cons = " / ".join(hol["cons"][:2]) if hol["cons"] else "특이 악재 없음"
     return (
         f"🎯 <b>스윙 매수 타점 포착 [{sig['tier']}등급]</b>\n"
-        f"{icon} {vname} · <b>{html.escape(sig['symbol'])}</b>\n"
+        f"{icon} {vname} · <b>{html.escape(disp_sym)}</b>\n"
         f"• 전략: {SETUP_NAME.get(sig['setup'], sig['setup'])}\n"
         f"• 현재 기준가: <b>{fmt_price(v, sig['entry_price'])}</b>\n"
         f"• 진입 허용구간: <b>{fmt_price(v, sig['min_entry_price'])} ~ {fmt_price(v, sig['max_entry_price'])}</b>\n"
@@ -944,6 +1077,7 @@ def scan_once():
             continue
         symbols = adapter.get_symbols()
         venue_candles = {}
+        sleep_sec = 0.55 if (venue in ("kr_stock", "us_stock") and KIS_MOCK) else 0.15
         for sym in symbols:
             try:
                 rows = adapter.fetch_ohlcv(sym, timeframe=TIMEFRAME, limit=150)
@@ -952,7 +1086,7 @@ def scan_once():
                 cached = load_candles(venue, sym, limit=200)
                 if len(cached) >= 30:
                     venue_candles[sym] = cached
-                time.sleep(0.15)
+                time.sleep(sleep_sec)
             except Exception as e:
                 logger.warning("[%s] %s fetch error: %s", venue, sym, e)
 
@@ -1077,7 +1211,8 @@ def health():
     return jsonify({
         "status": "running",
         "version": VERSION,
-        "mode": "SWING_10PCT_TARGET",
+        "mode": "SWING_10PCT_TOP50",
+        "scan_counts": {"upbit": CRYPTO_TOP_N, "kr_stock": KR_TOP_N, "us_stock": US_TOP_N},
         "venues": VENUES,
         "tracking_open_signals": open_n,
         "total_learning_samples": sh_n,
@@ -1127,7 +1262,7 @@ def autotune_route():
 def background_loop():
     send_telegram(
         f"🟢 <b>퀀트 스윙 봇 가동 시작 ({VERSION})</b>\n"
-        f"• 스캔 주기: 15분 간격 ({', '.join(VENUE_META[v][1] for v in VENUES)})\n"
+        f"• 스캔 범위: 업비트 상위{CRYPTO_TOP_N} · 국내 상위{KR_TOP_N} · 미국 상위{US_TOP_N}\n"
         f"• 명령어 확인: <b>/상태</b> · <b>/추적</b> · <b>/성적</b>"
     )
     while True:
