@@ -49,11 +49,14 @@ except ImportError:
 #   9) 차단 규칙 검증: 재현 학습 때 차단된 후보도 채점해, 차단 사유별로 실제로 도움이 됐는지 /복기 에 표시
 #
 #  V1.7 실시간 동행 모드 (자동매매 아님 — 판단만 알림)
-#   신호 종목(또는 /감시 로 직접 등록한 종목)을 1분봉으로 1분마다 따라가며
+#   '샀다' 보낸 종목(V1.8.1부터 자동 신호도 '샀다' 필요, /감시 직접 등록 포함)을 1분봉으로 1분마다 따라가며
 #   "대기(더 오를 여지) / 절반 매도 / 매도(다 올랐다·아니다 싶다·과열·손절선)"을 판단이 바뀔 때만 알림
 #   동행 판단 수익 vs 고정 규칙 수익을 /동행 에서 비교
+#
+#  V1.8 종목 물어보기: 텔레그램에 종목을 보내면 실시간 신호와 같은 분석으로
+#   🟢사세요 / 🟡지켜보기 / 🔴사지 마세요 / ⚪자리 아님 + 이유 + "이렇게 되면 매수 자리"
 # ============================================================
-VERSION = "SIGNAL-V1.7-TOP50"
+VERSION = "SIGNAL-V1.8.1-TOP50"
 app = Flask(__name__)
 UTC = timezone.utc
 KST = ZoneInfo("Asia/Seoul")
@@ -1987,6 +1990,8 @@ HELP_TXT = ("🧭 <b>명령어</b>\n"
             "• /동행 — 따라가는 종목의 지금 판단(대기·매도)\n"
             "• /감시 종목 [매수가] — 직접 산 종목도 1분마다 따라가기\n"
             "• /감시해제 종목 — 따라가기 중단\n"
+            "• /분석 종목 — 사세요·지켜보기·사지 마세요 판단 (그냥 '삼성전자', 'BTC 사?'처럼 보내도 됨)\n"
+            "• 샀다 [매수가] — 방금 '사세요' 받은 종목 동행 시작 (예: 샀다 · 샀다 71000 · BTC 샀다)\n"
             "• /테스트 — 알림 수신 테스트")
 
 
@@ -2075,6 +2080,11 @@ def telegram_command_loop():
                         send_telegram(f"🔔 알림 테스트 정상 ({datetime.now(KST).strftime('%H:%M:%S')})\n발송 대기 {TG_Q.qsize()}건 · 누적 발송 {TG_STATS['sent']}건")
                     elif cmd in ("/도움", "/help", "/start"):
                         send_telegram(HELP_TXT)
+                    elif cmd in ("/분석", "/ask", "/사"):
+                        ask_handle(text)
+                    elif not text.startswith("/"):
+                        if not bought_handle(text):      # V1.8: "샀다" → 동행 시작
+                            ask_handle(text)             # V1.8: 종목만 보내도 분석 ("삼성전자", "BTC 사?")
                 except Exception as e:
                     note_error("명령 처리", e)
                     send_telegram(f"⚠️ 명령 처리 중 오류: {html.escape(str(e)[:200])}")
@@ -2095,7 +2105,8 @@ def build_signal_message(sig: dict) -> str:
         learn = "\n🧠 학습 보정: " + ", ".join(f"{FEAT_NAME.get(k, k)} {'↑' if b > 0 else '↓'}" for k, b in top)
     trend = f" · 추세 {f['trend_slope']*100:+.1f}%" if f.get("trend_slope") is not None else ""
     return (
-        f"🎯 <b>매수 [{sig['tier']}등급]</b> · 산 뒤로는 1분마다 따라가며 대기·매도 알려드림\n"
+        f"🎯 <b>매수 [{sig['tier']}등급]</b>"
+        + (f" · 사셨으면 <b>샀다</b> (또는 '{html.escape(sig['symbol'].split('/')[0])} 샀다 매수가') → 1분마다 동행\n" if WATCH_ENABLE else "\n") +
         f"{icon} {vname} · <b>{html.escape(fmt_symbol(v, sig['symbol']))}</b>\n"
         f"• 전략: {SETUP_NAME.get(sig['setup'], sig['setup'])}\n"
         f"• 기준가: <b>{fmt_price(v, sig['entry_price'])}</b>\n"
@@ -2103,9 +2114,9 @@ def build_signal_message(sig: dict) -> str:
         f" (초과 시 추격 금지)\n"
         f"• 유효: <b>{sig['valid_until']} KST까지</b>\n"
         f"• 1차 반익절: <b>{fmt_price(v, sig['tp1_price'])}</b> (+{TP1_PCT*100:.1f}%)"
-        + (" → 도달하면 흐름 보고 <b>대기/절반 매도</b> 알림\n" if WATCH_ENABLE
+        + (" → 동행 중이면 흐름 보고 <b>대기/절반 매도</b> 알림\n" if WATCH_ENABLE
            else (" → 남은 절반 손절선을 <b>매수가로</b>\n" if PARTIAL_TP1 and BE_AFTER_TP1 else "\n")) +
-        f"• 최종 익절: <b>{fmt_price(v, sig['tp_price'])}</b> (+{TP_PCT*100:.1f}%)" + (" → 추세 강하면 대기 알림\n" if WATCH_ENABLE else "\n") +
+        f"• 최종 익절: <b>{fmt_price(v, sig['tp_price'])}</b> (+{TP_PCT*100:.1f}%)" + (" → 동행 중이면 추세 강할 때 대기 알림\n" if WATCH_ENABLE else "\n") +
         f"• 손절: <b>{fmt_price(v, sig['sl_price'])}</b> (-{SL_PCT*100:.1f}%)\n"
         f"• 최대 보유: {HOLD_TEXT.get(v, '')}\n"
         f"• 익절 도달 확률: <b>{sig['cal_prob']*100:.1f}%</b> · 건당 순기대값 {sig['ev']*100:+.2f}%\n"
@@ -2291,8 +2302,7 @@ def scan_once():
                           c["sl_price"], c["raw_prob"], c["cal_prob"], c["ev"], c["tier"],
                           " | ".join(c["holistic"]["pros"][:3]), json.dumps(c["feat"])))
         send_telegram(build_signal_message(c))
-        if WATCH_ENABLE:
-            watch_add(c["venue"], c["symbol"], c["entry_price"], c["setup"], "signal", wid=c["sig_id"])   # V1.7 실시간 동행
+        set_last_ctx(c["venue"], c["symbol"], c["entry_price"], c["setup"], c["sig_id"])
         sent[c["venue"]] += 1
 
     for v in VENUES:
@@ -2389,8 +2399,9 @@ def background_loop():
         f"• 목표 +{TP_PCT*100:.0f}% / 손절 -{SL_PCT*100:.1f}% / 최대 3일(주식 거래일)\n"
         f"• 한국투자 API: {tok}\n• 분산: 한 번에 시장당 {MAX_PER_VENUE_SCAN}건, 상관 {CORR_MAX:.2f}↑ 종목은 1건\n"
         f"• 과거 재현 학습: 첫 스캔 후 자동 시작 (끝나면 알림)\n"
-        f"• 실시간 동행: 신호 종목을 1분마다 따라가며 대기·매도 판단 알림 (/동행 /감시)\n"
-        f"• 명령어: /상태 /시장 /동행 /감시 /추적 /성적 /보류 /학습 /복기 /쏠림 /테스트")
+        f"• 실시간 동행: '샀다' 보낸 종목을 1분마다 따라가며 대기·매도 판단 알림 (/동행 /감시)\n"
+        f"• 종목 물어보기: 종목만 보내면 사세요/사지 마세요 판단 (예: 삼성전자, BTC 사?)\n"
+        f"• 명령어: /분석 /상태 /시장 /동행 /감시 /추적 /성적 /보류 /학습 /복기 /쏠림 /테스트")
     while True:
         try:
             scan_once()
@@ -2775,6 +2786,314 @@ def build_watch_reply() -> str:
         if pair:
             lines.append(f"• 같은 신호 비교: 동행 판단 {sum(x for x, _ in pair)/len(pair)*100:+.2f}% vs 고정 규칙 {sum(y for _, y in pair)/len(pair)*100:+.2f}% ({len(pair)}건)")
     return "\n".join(lines)
+
+# ============================================================
+# 13. V1.8 종목 물어보기: 텔레그램에 종목을 보내면 "사세요 / 지켜보기 / 사지 마세요 / 자리 아님"
+#   - "/분석 삼성전자", "/분석 BTC", 또는 그냥 "삼성전자", "BTC 사?", "005930 살까" 처럼 보내도 됨
+#   - 실시간 신호와 똑같은 분석(3가지 전략 조건 → 차단 규칙 → 확률 보정·학습 → 기대값 → 자동 보류)을 그 종목 하나에 적용
+#   - 지금 1분 흐름과 가격 이탈(추격 금지)도 같이 봄
+#   - 자리가 아니면 "어떻게 되면 매수 자리인지"를 알려 줌
+# ============================================================
+ASK_KR_BOOT_DAYS = int(os.getenv("ASK_KR_BOOT_DAYS", "18"))
+ASK_WORDS = ("사", "사?", "살까", "살까?", "사야", "사야돼", "사도", "사도돼", "어때", "어때?", "매수", "분석", "?", "어떰", "괜찮아")
+
+
+def _ask_candles(v: str, sym: str) -> list:
+    """분석용 1시간봉 확보: 저장분이 부족하면 받아서 저장"""
+    ad = ADAPTERS[v]
+    rows = load_candles(v, sym, 220)
+    try:
+        if v == "kr_stock" and len(rows) < 120:
+            ad.backfill(sym, ASK_KR_BOOT_DAYS)
+        new = ad.fetch_ohlcv(sym)
+        if new:
+            store_candles(v, sym, new)
+    except Exception as e:
+        note_error(f"분석 시세 {sym}", e)
+    return load_candles(v, sym, 220)
+
+
+def _venue_cross(v: str, sym: str, rows: list):
+    """상대강도: 같은 시장 저장 종목들과 비교 (신호 스캔과 같은 방식)"""
+    with db() as c:
+        syms = [r[0] for r in c.execute("""SELECT symbol FROM candles WHERE venue=? GROUP BY symbol HAVING COUNT(*)>=30""", (v,)).fetchall()]
+    vc = {s: load_candles(v, s, 220) for s in syms if s != sym}
+    vc[sym] = rows
+    return compute_cross_sectional_rs(vc, BENCH[v]).get(sym, (0.0, 0.0))
+
+
+def _how_to_buy(f: dict) -> list:
+    """자리가 아닐 때: 각 전략이 되려면 무엇이 필요한지"""
+    out = []
+    need = []
+    if f["down_streak"] < 4:
+        need.append(f"{4 - f['down_streak']}봉 더 연속 하락")
+    if f["rsi"] > 29:
+        need.append(f"RSI {f['rsi']:.0f}→29 이하")
+    out.append("• 과매도 반등: " + (" 또는 ".join(need) if need else "조건 근접"))
+    hi20 = f.get("hi20")
+    b = []
+    if not f["is_breakout"]:
+        b.append(f"20봉 고점 {hi20} 돌파" if hi20 else "20봉 고점 돌파")
+    if f["vol_ratio"] < 1.7:
+        b.append(f"거래량 {f['vol_ratio']:.1f}→1.7배 이상")
+    if f["rs_z"] < 0.4:
+        b.append(f"상대강도 {f['rs_z']:+.2f}→+0.40 이상")
+    out.append("• 거래량 돌파: " + (", ".join(b) if b else "조건 근접"))
+    if f.get("sq_pct") is not None:
+        out.append(f"• 수축 돌파: 변동성 수축 하위 {f['sq_pct']*100:.0f}% (20% 이하 + 볼린저 상단 돌파 필요)")
+    return out
+
+
+def analyze_symbol(v: str, sym: str) -> str:
+    icon, vname = VENUE_META.get(v, ("", v))
+    name = html.escape(fmt_symbol(v, sym))
+    rows = _ask_candles(v, sym)
+    if len(rows) < 30:
+        return f"{icon} <b>{name}</b>\n⚠️ 1시간봉이 {len(rows)}개뿐이라 분석할 수 없어요. (30개 이상 필요)"
+    bench_rows = load_candles(v, BENCH[v], 220)
+    if len(bench_rows) < 50 and BENCH[v] != sym:
+        try:
+            store_candles(v, BENCH[v], ADAPTERS[v].fetch_ohlcv(BENCH[v]) or [])
+            bench_rows = load_candles(v, BENCH[v], 220)
+        except Exception:
+            pass
+    bench_z = market_regime_z(bench_rows if BENCH[v] != sym else rows)
+    rs_z, vol_z = _venue_cross(v, sym, rows)
+    f = extract_features(rows, rs_z, vol_z, bench_z, v)
+    f["hi20"] = fmt_price(v, max(r[2] for r in rows[-21:-1]))
+    cands = scan_symbol_candidates(v, sym, f, include_veto=True)
+    load_tuner()
+    best, verdict, why = None, None, []
+    for c in cands:
+        if c.get("vetoed"):
+            continue
+        cal_p, used = calibrate_prob(v, c["setup"], c["side"], c["raw_prob"], f)
+        ev = calc_expected_value(v, c["setup"], cal_p)
+        c.update({"cal_prob": cal_p, "feat_used": used, "ev": ev})
+        if best is None or ev > best["ev"]:
+            best = c
+    vetoed = [c for c in cands if c.get("vetoed")]
+    phase = ADAPTERS[v].market_phase(datetime.now(KST))
+    live = None
+    try:
+        live = ADAPTERS[v].fetch_live_price(sym)
+    except Exception:
+        pass
+    drift = (live / f["close"] - 1) if live else 0.0
+    mr = None
+    try:
+        if watch_market_open(v, datetime.now(KST)):
+            mb = [b for b in _fetch_minutes(v, sym, 60) if b[4] > 0]
+            if len(mb) >= 16 and time.time() - mb[-1][0] <= 600:
+                mr = minute_read(mb)
+    except Exception:
+        pass
+
+    if best:
+        blocked = f"{v}|{best['setup']}|{best['side']}" in TUNER["block"]
+        if blocked:
+            verdict, why = "🟡 <b>지켜보기</b>", [f"{SETUP_NAME[best['setup']]} 조건은 맞지만, 이 전략은 최근 성적 부진으로 자동 보류 중"]
+        elif best["cal_prob"] < MIN_RAW_PROB or best["ev"] < MIN_NET_EV:
+            verdict, why = "🟡 <b>지켜보기</b>", [f"{SETUP_NAME[best['setup']]} 조건은 맞지만 기대값 {best['ev']*100:+.2f}% (기준 {MIN_NET_EV*100:+.2f}%) 미달"]
+        elif drift > MAX_CHASE_PCT:
+            verdict, why = "🟡 <b>지켜보기 (추격 금지)</b>", [f"신호 봉 마감가보다 이미 {drift*100:+.1f}% 올라 있음 → 눌림 기다리기"]
+        elif drift < -MAX_DROP_PCT:
+            verdict, why = "🟡 <b>지켜보기</b>", [f"신호 봉 마감가보다 {drift*100:+.1f}% 더 빠지는 중 → 바닥 확인 후"]
+        elif mr and mr["mom"] == "약" and best["setup"] != "MEAN_REV":
+            verdict, why = "🟡 <b>지켜보기</b>", [f"돌파 자리인데 지금 1분 흐름이 약함 (15분 {mr['m15']*100:+.1f}%)"]
+        else:
+            verdict = "🟢 <b>사세요</b>"
+            why = [f"{SETUP_NAME[best['setup']]} · 익절 도달 확률 {best['cal_prob']*100:.0f}% · 건당 기대값 {best['ev']*100:+.2f}%"]
+            if phase != "open" and v != "upbit":
+                why.append("지금은 장 마감 → 다음 장 시작 때 가격이 허용 범위 안이면 매수")
+    elif vetoed:
+        verdict = "🔴 <b>사지 마세요</b>"
+        c = vetoed[0]
+        why = [f"{SETUP_NAME[c['setup']]} 조건은 보이지만 차단 규칙에 걸림"] + c["holistic"]["cons"][:3]
+    else:
+        bad = []
+        if f["trend_slope"] is not None and f["trend_slope"] < -0.03:
+            bad.append(f"장기 하락 추세 (100봉 기울기 {f['trend_slope']*100:+.1f}%)")
+        if f["rs_z"] <= -RS_VETO_Z:
+            bad.append(f"시장 대비 지나친 약세 (RS {f['rs_z']:+.2f})")
+        if f["bench_z"] <= -1.2:
+            bad.append(f"시장 전체 급락세 (z={f['bench_z']:+.2f})")
+        if f["mfi"] >= 85 and f["rsi"] >= 70:
+            bad.append(f"과열 (RSI {f['rsi']:.0f}, MFI {f['mfi']:.0f})")
+        if bad:
+            verdict, why = "🔴 <b>사지 마세요</b>", bad
+        else:
+            verdict, why = "⚪ <b>지금은 매수 자리 아님</b>", ["3가지 전략(과매도 반등·거래량 돌파·수축 돌파) 조건에 안 맞음"]
+
+    hol = holistic_evaluate_long((best or (vetoed[0] if vetoed else {"setup": "MEAN_REV"}))["setup"], f)
+    lines = [f"🔍 {icon} <b>{name}</b> · {vname}", f"👉 {verdict}"]
+    lines += [f"• {html.escape(w)}" for w in why]
+    px = live or f["close"]
+    if verdict.startswith("🟢"):
+        lines += [f"• 매수 기준가 {fmt_price(v, px)} (허용 {fmt_price(v, px*(1-MAX_DROP_PCT))} ~ {fmt_price(v, px*(1+MAX_CHASE_PCT))})",
+                  f"• 1차 {fmt_price(v, px*(1+TP1_PCT))} · 목표 {fmt_price(v, px*(1+TP_PCT))} · 손절 {fmt_price(v, px*(1-SL_PCT))}",
+                  f"• 권장 비중 자금의 {kelly_weight(v, best['setup'], best['cal_prob'])*100:.0f}%",
+                  "• 사셨으면 → <b>샀다</b> (또는 '샀다 매수가') 보내 주세요. 1분마다 대기·매도 알려드림"]
+        set_last_ctx(v, sym, px, best["setup"])
+    if hol["pros"]:
+        lines.append("✅ " + html.escape(" / ".join(hol["pros"][:3])))
+    if hol["cons"] and not verdict.startswith("🔴"):
+        lines.append("⚠️ " + html.escape(" / ".join(hol["cons"][:3])))
+    if not best:
+        lines.append("\n📌 <b>이렇게 되면 매수 자리</b>")
+        lines += _how_to_buy(f)
+    trend = f" · 추세 {f['trend_slope']*100:+.1f}%" if f.get("trend_slope") is not None else ""
+    lines.append(f"\n📊 현재 {fmt_price(v, px)} · RSI {f['rsi']:.0f} · MFI {f['mfi']:.0f} · 거래량 {f['vol_ratio']:.1f}배 · RS {f['rs_z']:+.2f} · 시장 z {f['bench_z']:+.2f}{trend}")
+    if mr:
+        lines.append(f"⏱ 1분 흐름: {mr['mom']} (15분 {mr['m15']*100:+.1f}%, RSI {mr['rsi']:.0f})")
+    if phase != "open" and v != "upbit":
+        lines.append(f"🕐 {PHASE_TXT.get(phase, phase)} — 마지막 1시간봉 기준")
+    lines.append("※ 참고용 판단이에요. 매수는 본인 판단으로.")
+    return "\n".join(lines)
+
+
+def _ask_parse(text: str):
+    """'/분석 X', 'X', 'X 사?', 'X 살까' → 종목 문자열 (아니면 None)"""
+    t = text.strip()
+    if t.startswith("/"):
+        parts = t.split()
+        return parts[1] if len(parts) >= 2 else ""
+    toks = t.replace("?", " ").split()
+    if not toks or len(toks) > 3:
+        return None
+    rest = [x for x in toks[1:] if x not in ASK_WORDS and x.rstrip("?") not in ASK_WORDS]
+    return toks[0] if not rest else None
+
+
+def ask_handle(text: str):
+    """별도 스레드: 국내 첫 조회는 과거봉 받느라 10~20초 걸릴 수 있음"""
+    q = _ask_parse(text)
+    if q is None:
+        return False
+    if not q:
+        send_telegram("사용법: /분석 종목 (또는 그냥 종목만 보내기)\n예) 삼성전자 · 005930 · BTC · NVDA 사?")
+        return True
+    v, sym = _resolve_symbol(q)
+    if v == "us_stock" and not text.startswith("/") and not q.isupper():
+        return False                                     # 소문자 영어 대화("ok" 등)는 종목으로 보지 않음
+    if not v:
+        if not text.startswith("/"):
+            return False                                 # 그냥 대화로 보고 무시
+        send_telegram(f"⚠️ 종목을 못 찾았어요: {html.escape(q)}\n국내는 6자리 코드로 보내 주세요 (예: 005930)")
+        return True
+
+    def run():
+        try:
+            if v == "kr_stock" and len(load_candles(v, sym, 120)) < 120:
+                send_telegram(f"🔍 {html.escape(fmt_symbol(v, sym))} 과거 시세 받는 중… (10~20초)")
+            send_telegram(analyze_symbol(v, sym))
+        except Exception as e:
+            note_error(f"분석 {q}", e)
+            send_telegram(f"⚠️ 분석 중 오류: {html.escape(str(e)[:150])}")
+    threading.Thread(target=run, daemon=True, name="ask").start()
+    return True
+
+
+# ---------- V1.8 "샀다" → 동행 시작 ----------
+LAST_CTX = {}                                            # 마지막으로 🟢사세요/매수 신호를 보낸 종목
+BUY_WORDS = ("샀다", "샀어", "샀음", "샀어요", "샀습니다", "매수했다", "매수함", "매수했어", "매수완료", "삼", "들어감", "탔다", "탐")
+
+
+def set_last_ctx(v: str, sym: str, price: float, setup: str = "", wid: str = None):
+    LAST_CTX.update({"v": v, "sym": sym, "price": float(price), "setup": setup, "wid": wid, "ts": time.time()})
+
+
+def bought_handle(text: str) -> bool:
+    """'샀다' / '샀다 71000' / '삼성전자 샀다 71000' / 'BTC 샀어' → 동행 시작 (가격 없으면 지금 가격)"""
+    toks = text.replace(",", "").split()
+    if not toks or not any(t in BUY_WORDS for t in toks) or len(toks) > 4:
+        return False
+    price, q = None, None
+    for t in toks:
+        if t in BUY_WORDS:
+            continue
+        num = re.sub(r"^\$|원$|달러$|\$$", "", t)
+        if re.fullmatch(r"\d{6}", num) and (q is None) and (num.startswith("0") or any(
+                re.fullmatch(r"[\d.]+", re.sub(r"^\$|원$|달러$|\$$", "", x)) for x in toks[toks.index(t) + 1:])):
+            q = num                                      # V1.8.1: '005930 샀다 71000' → 6자리는 종목코드
+            continue
+        try:
+            price = float(num)
+            continue
+        except ValueError:
+            q = t
+    if q:
+        v, sym = _resolve_symbol(q)
+        if not v:
+            send_telegram(f"⚠️ 종목을 못 찾았어요: {html.escape(q)}")
+            return True
+        setup, wid = "", None
+        if LAST_CTX.get("sym") == sym and time.time() - LAST_CTX["ts"] <= 6 * 3600:
+            setup, wid = LAST_CTX.get("setup", ""), LAST_CTX.get("wid")
+    elif LAST_CTX and time.time() - LAST_CTX["ts"] <= 6 * 3600:
+        v, sym, setup, wid = LAST_CTX["v"], LAST_CTX["sym"], LAST_CTX.get("setup", ""), LAST_CTX.get("wid")
+    elif _recent_open_signal():                          # V1.8.1: 재배포로 기억이 지워져도 6시간 안 열린 신호로 이어받기
+        v, sym, setup, wid = _recent_open_signal()
+    else:
+        send_telegram("어떤 종목을 사셨는지 같이 보내 주세요. 예) 삼성전자 샀다 71000 · BTC 샀다")
+        return True
+    if price is None:
+        try:
+            price = ADAPTERS[v].fetch_live_price(sym)
+        except Exception:
+            price = None
+        price = price or (LAST_CTX.get("price") if LAST_CTX.get("sym") == sym else None)
+    if not price:
+        send_telegram("⚠️ 현재가를 못 가져왔어요. 매수가를 같이 보내 주세요. 예) 샀다 71000")
+        return True
+    try:
+        live = ADAPTERS[v].fetch_live_price(sym)
+    except Exception:
+        live = None
+    if live and abs(price / live - 1) > 0.3:             # V1.8.1: 0 하나 빠진 오타 등 → 바로 손절 판단 나는 것 방지
+        send_telegram(f"⚠️ 매수가({fmt_price(v, price)})와 현재가({fmt_price(v, live)}) 차이가 30%를 넘어요. 가격 확인 후 다시 보내 주세요.")
+        return True
+    with db() as c:                                      # 이미 따라가는 중이면 매수가만 바로잡기
+        row = c.execute("SELECT wid FROM watch WHERE closed=0 AND venue=? AND symbol=? ORDER BY start_ts DESC LIMIT 1", (v, sym)).fetchone()
+        if row:
+            c.execute("UPDATE watch SET entry_price=?, peak=MAX(peak, ?), source=CASE WHEN source='signal' THEN 'signal' ELSE 'bought' END WHERE wid=?",
+                      (float(price), float(price), row[0]))
+    if not row:
+        with db() as c:                                  # V1.8.1: 아직 열린 자동 신호면 그 신호에 묶기 (고정 규칙 알림 대신 동행 알림, /동행 비교용)
+            if not wid:
+                r2 = c.execute("SELECT sig_id, setup FROM signals WHERE status='OPEN' AND venue=? AND symbol=? ORDER BY entry_ts DESC LIMIT 1", (v, sym)).fetchone()
+                if r2:
+                    wid, setup = r2[0], setup or r2[1]
+            if wid and c.execute("SELECT 1 FROM watch WHERE wid=?", (wid,)).fetchone():
+                wid = None                               # 같은 신호로 이미 끝난 동행이 있으면 새로 시작
+        watch_add(v, sym, price, setup, "signal" if wid else "bought", wid=wid)
+    chase = ""
+    if wid:
+        with db() as c:
+            mx = c.execute("SELECT max_entry_price FROM signals WHERE sig_id=?", (wid,)).fetchone()
+        if mx and mx[0] and price > mx[0]:
+            chase = f"\n• ⚠️ 진입 허용가({fmt_price(v, mx[0])})보다 비싸게 사셨어요 → 손절·목표는 매수가 기준으로 따라가요"
+    send_telegram(f"👀 <b>동행 시작</b> {VENUE_META[v][0]} <b>{html.escape(fmt_symbol(v, sym))}</b>\n"
+                  f"• 매수가 {fmt_price(v, price)} · 1분마다 확인, 대기·절반 매도·매도 판단이 바뀔 때 알림\n"
+                  f"• 손절선 {fmt_price(v, price*(1-SL_PCT))} · 1차 {fmt_price(v, price*(1+TP1_PCT))} · 목표 {fmt_price(v, price*(1+TP_PCT))}\n"
+                  f"• 매수가가 다르면 '샀다 가격'으로 다시 보내면 고쳐져요 · 그만 따라가기: /감시해제 {html.escape(sym.split('/')[0])}" + chase)
+    return True
+
+
+def _recent_open_signal():
+    with db() as c:
+        r = c.execute("SELECT venue, symbol, setup, sig_id, entry_ts FROM signals WHERE status='OPEN' ORDER BY entry_ts DESC LIMIT 1").fetchone()
+    if not r:
+        return None
+    try:
+        ts = datetime.fromisoformat(r[4])
+        ts = ts if ts.tzinfo else ts.replace(tzinfo=KST)
+        if (datetime.now(KST) - ts).total_seconds() > 6 * 3600:
+            return None
+    except Exception:
+        return None
+    return r[0], r[1], r[2], r[3]
 
 
 init_db()
