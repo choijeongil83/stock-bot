@@ -33,7 +33,7 @@ except ImportError:
 #   텔레그램 발송 큐(재시도·429 대기·HTML 오류 시 일반 텍스트 재전송·긴 메시지 분할)
 #   상태 명령 /상태 /시장 /보류 /학습 /테스트, 수집 연속 실패·복구 알림, 매일 08:30 상태 보고
 # ============================================================
-VERSION = "SIGNAL-V1.5.1-TOP50"
+VERSION = "SIGNAL-V1.5.2-TOP50"
 app = Flask(__name__)
 UTC = timezone.utc
 KST = ZoneInfo("Asia/Seoul")
@@ -66,7 +66,9 @@ US_BENCHMARK = os.getenv("US_BENCHMARK", "SPY")                # 시장 흐름 �
 KIS_APP_KEY = os.getenv("KIS_APP_KEY", "")
 KIS_APP_SECRET = os.getenv("KIS_APP_SECRET", "")
 KIS_BASE = "https://openapi.koreainvestment.com:9443"
-KIS_SLEEP = float(os.getenv("KIS_SLEEP", "0.07"))              # 실전 초당 20건 한도 이내
+KIS_SLEEP = float(os.getenv("KIS_SLEEP", "0.08"))              # 실전 초당 20건 한도 이내
+KIS_TOKEN = {"tok": None, "since": None, "last_try": 0.0}   # V1.5.2 토큰 메모리 보관
+KIS_STATS = defaultdict(int)
 
 # --- 익절·손절·보유 ---
 TP1_PCT = float(os.getenv("TP1_PCT", "0.050"))
@@ -429,41 +431,55 @@ class KISAdapter:
 
     # --- 토큰 ---
     def _get_token(self, force: bool = False):
+        """토큰은 메모리·DB에 보관해 재사용. 강제 재발급은 진짜 만료일 때만, 그리고 1분에 1번까지 (KIS 발급 한도)"""
         if not KIS_APP_KEY or not KIS_APP_SECRET:
             STATE["kis_token_ok"], STATE["kis_token_err"] = False, "KIS_APP_KEY/SECRET 미설정"
             return None
         now = datetime.now(UTC)
-        if not force:
+        cached = KIS_TOKEN.get("tok")
+        if not cached:
             with db() as c:
                 row = c.execute("SELECT val, since FROM tuner_state WHERE key='kis_token_real'").fetchone()
             if row and row[0] and row[1]:
                 try:
                     if now - datetime.fromisoformat(row[1]) < timedelta(hours=12):
-                        STATE["kis_token_ok"] = True
-                        return row[0]
+                        cached = row[0]
+                        KIS_TOKEN.update({"tok": cached, "since": datetime.fromisoformat(row[1])})
                 except Exception:
                     pass
+        if cached and KIS_TOKEN.get("since") and now - KIS_TOKEN["since"] >= timedelta(hours=12):
+            force = True                                   # 12시간 지나면 미리 갱신
+        if cached and not force:
+            STATE["kis_token_ok"] = True
+            return cached
+        if time.time() - KIS_TOKEN.get("last_try", 0.0) < 65:  # 1분 1회 한도 → 기존 토큰 계속 사용
+            return cached
+        KIS_TOKEN["last_try"] = time.time()
         try:
             r = http_session.post(f"{KIS_BASE}/oauth2/tokenP",
                                   json={"grant_type": "client_credentials", "appkey": KIS_APP_KEY, "appsecret": KIS_APP_SECRET},
                                   timeout=15)
-            r.raise_for_status()
-            token = r.json().get("access_token")
-            if token:
+            js = r.json() if r.content else {}
+            token = js.get("access_token")
+            if r.status_code == 200 and token:
                 with db() as c:
                     c.execute("INSERT OR REPLACE INTO tuner_state VALUES('kis_token_real',?,?)", (token, now.isoformat()))
+                KIS_TOKEN.update({"tok": token, "since": now})
                 STATE["kis_token_ok"], STATE["kis_token_err"] = True, None
                 return token
-            raise RuntimeError(r.text[:200])
+            raise RuntimeError(f"{r.status_code} {js.get('error_code', '')} {js.get('error_description', '') or r.text[:120]}")
         except Exception as e:
-            STATE["kis_token_ok"], STATE["kis_token_err"] = False, str(e)[:200]
+            STATE["kis_token_err"] = str(e)[:200]
+            if not cached:
+                STATE["kis_token_ok"] = False
             note_error("KIS 토큰", e)
-            return None
+            return cached                                  # 재발급 실패해도 기존 토큰이 있으면 계속 사용
 
     def _get(self, path: str, tr_id: str, params: dict):
-        """GET + 토큰 만료 시 1회 재발급 재시도. 실패 시 None"""
-        for attempt in range(2):
-            tok = self._get_token(force=attempt > 0)
+        """GET. 한도 초과·서버 오류는 같은 토큰으로 잠시 후 재시도, 토큰 만료일 때만 재발급."""
+        force = False
+        for attempt in range(3):
+            tok = self._get_token(force=force)
             if not tok:
                 return None
             hdr = {"content-type": "application/json; charset=utf-8", "authorization": f"Bearer {tok}",
@@ -472,20 +488,27 @@ class KISAdapter:
                 r = http_session.get(f"{KIS_BASE}{path}", headers=hdr, params=params, timeout=15)
                 js = r.json() if r.content else {}
             except Exception as e:
-                note_error(f"KIS {tr_id}", e)
-                return None
-            msg = f"{js.get('msg_cd', '')} {js.get('msg1', '')}"
-            if r.status_code in (401, 403) or "EGW00123" in msg or "만료" in msg:
-                continue                                 # 토큰 재발급 후 재시도
-            if r.status_code == 429 or "EGW00201" in msg:  # 초당 한도 초과
-                time.sleep(1.0)
-                continue
-            if r.status_code != 200 or str(js.get("rt_cd", "0")) not in ("0", ""):
-                if attempt == 0 and r.status_code >= 500:
+                if attempt < 2:
                     time.sleep(0.5)
                     continue
-                note_error(f"KIS {tr_id}", f"{r.status_code} {msg.strip()}")
+                note_error(f"KIS {tr_id}", e)
                 return None
+            msg = f"{js.get('msg_cd', '')} {js.get('msg1', '')}".strip()
+            if "EGW00201" in msg or r.status_code == 429:  # 초당 한도 초과 → 쉬었다 재시도 (토큰 재발급 X)
+                KIS_STATS["rate_limited"] += 1
+                time.sleep(1.0 + attempt)
+                continue
+            if "EGW00123" in msg or "EGW00121" in msg or "만료" in msg or r.status_code == 401:
+                note_error(f"KIS {tr_id}", f"토큰 만료/무효 → 재발급 ({r.status_code} {msg[:60]})")
+                force = True
+                continue
+            if r.status_code != 200 or str(js.get("rt_cd", "0")) not in ("0", ""):
+                if r.status_code >= 500 and attempt < 2:
+                    time.sleep(0.7)
+                    continue
+                note_error(f"KIS {tr_id}", f"{r.status_code} {msg[:120]}")
+                return None
+            KIS_STATS["ok"] += 1
             return js
         return None
 
@@ -592,12 +615,16 @@ class KISAdapter:
             except Exception:
                 pass
         if now < start + timedelta(minutes=2):
+            self.last_resp = True                        # 이미 최신 완성 봉까지 저장됨
             return []
         mins = {}
+        self.last_resp = False
         t = min(now, now.replace(hour=15, minute=31, second=0, microsecond=0))
         for _ in range(16):
             rows = [r for r in self._kr_minute_page(symbol, t.strftime("%H%M%S")) if r[0] == today]
             time.sleep(KIS_SLEEP)
+            if rows:
+                self.last_resp = True                    # API 응답 정상 (완성 봉이 없어도 수집은 성공)
             if not rows:
                 break
             for r in rows:
@@ -630,6 +657,7 @@ class KISAdapter:
         return out
 
     def _fetch_us_ohlcv(self, symbol: str) -> list:
+        self.last_resp = False
         cached = US_EXCD_CACHE.get(symbol)
         for excd in ([cached] if cached else []) + [e for e in ("NAS", "NYS", "AMS") if e != cached]:
             js = self._get("/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice", "HHDFS76950200",
@@ -639,6 +667,7 @@ class KISAdapter:
             if not items:
                 continue
             US_EXCD_CACHE[symbol] = excd
+            self.last_resp = True
             out = []
             for it in reversed(items):
                 d, t = it.get("kymd", ""), it.get("khms", "")
@@ -1320,7 +1349,7 @@ def build_status_reply() -> str:
     up = datetime.now(KST) - STATE["started_at"]
     nxt = STATE["next_scan_ts"]
     nxt_txt = f"약 {max(0, int((nxt - time.time()) // 60))}분 후" if nxt else "진행 중"
-    kis = "정상" if STATE["kis_token_ok"] else ("미확인" if STATE["kis_token_ok"] is None else f"⚠️ 실패 ({STATE['kis_token_err']})")
+    kis = ("정상" + (f" (조회 {KIS_STATS['ok']}건, 한도 대기 {KIS_STATS['rate_limited']}회)" if KIS_STATS["ok"] else "")) if STATE["kis_token_ok"] else ("미확인" if STATE["kis_token_ok"] is None else f"⚠️ 실패 ({STATE['kis_token_err']})")
     tg_ok = TG_STATS["poll_ok"] or "-"
     lines = [
         f"🤖 <b>봇 상태 ({VERSION})</b>",
@@ -1341,7 +1370,7 @@ def build_status_reply() -> str:
         warn = " ⚠️" if STATE["fail_streak"].get(v, 0) >= FAIL_ALERT_N else ""
         lines.append(f"{icon} <b>{name}</b>{warn} · {PHASE_TXT.get(s.get('phase'), '-')} · {s.get('time', '-')}")
         if s.get("phase") != "closed":
-            lines.append(f"   종목 {s.get('symbols', 0)} ({s.get('list_src', '-')}) · 시세 {s.get('candles_ok', 0)} 성공/{s.get('fetch_err', 0)} 실패"
+            lines.append(f"   종목 {s.get('symbols', 0)} ({s.get('list_src', '-')}) · 시세 {s.get('candles_ok', 0)} 성공/{s.get('fetch_err', 0)} 실패 · 새 봉 {s.get('new_bars', 0)}"
                          f" · 후보 {s.get('candidates', 0)} · 발송 {s.get('sent', 0)}")
     lines += [
         "",
@@ -1590,10 +1619,12 @@ def scan_venue(venue: str, now_kst: datetime, all_candidates: list):
         return
     t0 = time.time()
     symbols = adapter.get_symbols()
-    venue_candles, ok, err = {}, 0, 0
+    venue_candles, ok, err, resp = {}, 0, 0, 0
     for sym in symbols:
         try:
             rows = adapter.fetch_ohlcv(sym)
+            if rows or getattr(adapter, "last_resp", False):
+                resp += 1                                # 시세 응답 성공 (새 완성 봉 여부와 무관)
             if rows:
                 store_candles(venue, sym, rows)
                 ok += 1
@@ -1606,17 +1637,14 @@ def scan_venue(venue: str, now_kst: datetime, all_candidates: list):
             note_error(f"{venue} {sym}", e)
     bench_sym = BENCH[venue]
     real = [s for s in symbols if s != bench_sym or venue == "upbit"]
-    st.update({"symbols": len(real), "candles_ok": ok, "fetch_err": err, "analyzable": len(venue_candles)})
+    st.update({"symbols": len(real), "candles_ok": resp, "new_bars": ok, "fetch_err": err, "analyzable": len(venue_candles)})
     if venue != "upbit" and len(venue_candles) < len(real) * 0.5:
         st["warmup"] = f"30봉 이상 {len(venue_candles)}/{len(real)}종목 (주식은 약 5거래일 필요)"
     else:
         st.pop("warmup", None)
 
     # 수집 연속 실패 감시 → 알림 / 복구 알림
-    expected_new = phase in ("open", "data")
-    failed = expected_new and ok == 0 and venue != "upbit" and now_kst.minute >= 5
-    if venue == "upbit":
-        failed = ok == 0
+    failed = resp == 0 and len(symbols) > 0           # 응답이 하나도 없을 때만 실패
     if failed:
         STATE["fail_streak"][venue] += 1
         if STATE["fail_streak"][venue] >= FAIL_ALERT_N and venue not in STATE["fail_alerted"]:
@@ -1825,13 +1853,20 @@ def background_loop():
         except Exception as e:
             note_error("채점", e)
             logger.exception("Grading cycle error")
+        STATE["next_scan_ts"] = time.time() + SCAN_INTERVAL
+        time.sleep(SCAN_INTERVAL)
+        STATE["next_scan_ts"] = None
+
+
+def daily_report_loop():
+    """V1.5.2: 1분마다 확인 → 08:30 정각에 보고"""
+    time.sleep(30)
+    while True:
         try:
             daily_report_check()
         except Exception as e:
             note_error("일일 보고", e)
-        STATE["next_scan_ts"] = time.time() + SCAN_INTERVAL
-        time.sleep(SCAN_INTERVAL)
-        STATE["next_scan_ts"] = None
+        time.sleep(60)
 
 
 def start_background():
@@ -1843,6 +1878,7 @@ def start_background():
     threading.Thread(target=telegram_sender_loop, daemon=True, name="tg-sender").start()
     threading.Thread(target=telegram_command_loop, daemon=True, name="tg-poll").start()
     threading.Thread(target=background_loop, daemon=True, name="scanner").start()
+    threading.Thread(target=daily_report_loop, daemon=True, name="daily-report").start()
 
 
 init_db()
