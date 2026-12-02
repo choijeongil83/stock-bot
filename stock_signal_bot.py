@@ -3193,6 +3193,8 @@ def bought_handle(text: str) -> bool:
     if live and abs(price / live - 1) > 0.3:             # V1.8.1: 0 하나 빠진 오타 등 → 바로 손절 판단 나는 것 방지
         send_telegram(f"⚠️ 매수가({fmt_price(v, price)})와 현재가({fmt_price(v, live)}) 차이가 30%를 넘어요. 가격 확인 후 다시 보내 주세요.")
         return True
+    if SURGE_BOUGHT_SURGE:                               # V2.5: '샀다' → 급등 규칙으로 실시간 모니터링 (선진입 알림 종목이면 그 추적에 연결)
+        return _surge_bought(v, sym, price)
     with db() as c:                                      # 이미 따라가는 중이면 매수가만 바로잡기
         row = c.execute("SELECT wid FROM watch WHERE closed=0 AND venue=? AND symbol=? AND source NOT IN ('virtual','shadow') ORDER BY start_ts DESC LIMIT 1", (v, sym)).fetchone()
         if row:
@@ -3217,6 +3219,42 @@ def bought_handle(text: str) -> bool:
                   f"• 매수가 {fmt_price(v, price)} · 1분마다 확인, 대기·절반 매도·매도 판단이 바뀔 때 알림\n"
                   f"• 손절선 {fmt_price(v, price*(1-sl_of(v)))} · 1차 {fmt_price(v, price*(1+tp1_of(v)))} · 목표 {fmt_price(v, price*(1+tp_of(v)))}\n"
                   f"• 매수가가 다르면 '샀다 가격'으로 다시 보내면 고쳐져요 · 그만 따라가기: /감시해제 {html.escape(sym.split('/')[0])}" + chase)
+    return True
+
+
+SURGE_BOUGHT_SURGE = os.getenv("SURGE_BOUGHT_SURGE", "1") == "1"
+
+
+def _surge_bought(v: str, sym: str, price: float) -> bool:
+    with db() as c:
+        row = c.execute("""SELECT wid, setup, stop_pct FROM watch WHERE closed=0 AND venue=? AND symbol=? AND kind='surge'
+                           AND source NOT IN ('virtual','shadow') ORDER BY start_ts DESC LIMIT 1""", (v, sym)).fetchone()
+    if row:
+        wid, setup, stop = row
+        with db() as c:
+            c.execute("UPDATE watch SET bought=1, entry_price=?, peak=MAX(peak, ?) WHERE wid=?", (float(price), float(price), wid))
+    else:                                                # 알림 없이 직접 산 종목도 급등 규칙으로 따라가기
+        stop, feat = None, None
+        try:
+            bars = _fetch_minutes(v, sym, 60)
+            m = surge_metrics(bars, v) if bars else None
+            if m:
+                stop, feat = surge_stop_pct(v, m), surge_feat(v, m, _bench_cached(v), None)
+        except Exception as e:
+            note_error("샀다 지표", e)
+        stop = stop or max(SG_STOP_LO[v] * 1.3, 0.05)
+        setup, wid = "SURGE", f"surge|{v}|{sym}|{int(time.time())}"
+        watch_add(v, sym, float(price), "SURGE", source="surge", wid=wid, kind="surge", stop_pct=stop, feat=feat)
+        with db() as c:
+            c.execute("UPDATE watch SET bought=1 WHERE wid=?", (wid,))
+    set_last_ctx(v, sym, price, setup, wid)
+    tstop = min(stop, SURGE_TRAIL_CAP)
+    pre_line = (f"• 🎯 선진입 상태 — 급등이 {SURGE_PRE_MAX_MIN:.0f}분 안에 오면 🚀 보유 유지, 안 오면 정리 알림\n" if setup == "PRE" else "")
+    send_telegram(f"👀 <b>모니터링 시작</b> {VENUE_META[v][0]} <b>{html.escape(fmt_symbol(v, sym))}</b>\n"
+                  f"• 매수가 {fmt_price(v, price)} · 20초마다 차트를 다시 보며 계속 들고 갈지 판단\n"
+                  f"• 손절 <b>{fmt_price(v, price*(1-stop))}</b> (-{stop*100:.1f}%) · +{tstop*SURGE_LOCK_R*100:.1f}% 넘으면 매도선을 본전 위로 올리며 고점 추적\n"
+                  + pre_line +
+                  f"• 이익 상한·보유 시간 제한 없음 · 매도 타이밍이 오면 알림 · 매수가 다르면 '샀다 가격'으로 다시 보내세요 · 그만: /감시해제 {html.escape(sym.split('/')[0])}")
     return True
 
 
@@ -3508,8 +3546,9 @@ SURGE_LOCK_R = float(os.getenv("SURGE_LOCK_R", "0.8"))
 SURGE_STOP_K = float(os.getenv("SURGE_STOP_K", "12.0"))             # 손절폭 = 최근 1분 평균 변동폭 × K (아래 상·하한 안에서)
 SURGE_VIRTUAL_MAX = int(os.getenv("SURGE_VIRTUAL_MAX", "6"))
 SURGE_WL_ENABLE = os.getenv("SURGE_WL_ENABLE", "1") == "1"
-SURGE_WL_ALERT = os.getenv("SURGE_WL_ALERT", "1") == "1"
+SURGE_WL_ALERT = os.getenv("SURGE_WL_ALERT", "0") == "1"           # 👀 대기 목록 알림 — 끔 (선진입 🎯 알림이 대신함)
 SURGE_WL_TTL = int(os.getenv("SURGE_WL_TTL", "30"))                # 대기 목록 보관(분)
+SURGE_FIRE_ALERT = os.getenv("SURGE_FIRE_ALERT", "0") == "1"          # 0 = 🚀 급등 포착 알림 끔 (선진입 알림만) — 포착은 조용히 기록·학습
 SURGE_REQUIRE_WL = os.getenv("SURGE_REQUIRE_WL", "0") == "1"        # 대기 목록(사전 신호)에 먼저 올라온 종목만 급등 알림 → 알림 수↓·초기 진입
 SURGE_PRE_ENABLE = os.getenv("SURGE_PRE_ENABLE", "1") == "1"        # 선진입: 대기 목록('돌파 직전')에 오르는 순간 미리 들어가 있게 알림
 SURGE_PRE_KINDS = os.getenv("SURGE_PRE_KINDS", "돌파 직전")
@@ -4251,6 +4290,10 @@ def surge_cycle(venue: str, now_kst: datetime):
             surge_virtual(venue, sym, m, feat)                # 같은 순간 여러 개면 2등부터는 가상 추적만
             st["blocked"]["동시 후보(2등 이하)"] += 1
             continue
+        if not SURGE_FIRE_ALERT:                              # 선진입 전용: 이미 터진 급등은 알리지 않고 기록·학습만
+            surge_virtual(venue, sym, m, feat)
+            st["blocked"]["급등 포착 알림 꺼짐(선진입만)"] += 1
+            continue
         surge_alert(venue, sym, m, dchg, feat)
         sent += 1
     st["sent_total"] = st.get("sent_total", 0) + sent
@@ -4876,7 +4919,8 @@ def startup_message() -> str:
     return (f"🟢 <b>급등 단타 봇 가동 ({VERSION})</b>\n"
             f"• 대상: 업비트 · 국내 · 미국 — 1분봉 {SURGE_EVERY}초마다 훑기 (순위 API + 업비트 전체 시세)\n"
             f"• 포착: 거래량 급증({SG_VOLK['upbit']:.1f}/{SG_VOLK['kr_stock']:.0f}/{SG_VOLK['us_stock']:.0f}배↑) + 3분 상승 + 직전 고점 돌파 + 매수 우위\n"
-            f"• 진입: 알림 즉시 시장가 · 손절은 변동성 기준 -3~10% (넉넉하게) · 보유 시간·이익 상한 없음\n"
+            f"• 알림: <b>🎯 선진입만</b> (👀 후보 목록·🚀 급등 포착 알림은 끔 — 기록·학습만) · '종목 샀다 가격' 보내면 그때부터 실시간 모니터링 (알림 없이 직접 산 종목도 가능)\n"
+            f"• 진입: 시장가 · 손절은 변동성 기준 -3~10% (넉넉하게) · 보유 시간·이익 상한 없음\n"
             f"• 청산: 20초마다 차트를 다시 보고 판단 — 이익 잠금 → 고점 추적, 윗꼬리 폭발·상승 힘 빠짐·장 마감 전 정리 (<b>'샀다' 보내신 종목만 알림</b>, 안 사신 종목도 조용히 추적해 학습)\n"
             f"• 방어: 연속 손절 {SURGE_LOSS_STREAK}회 {SURGE_PAUSE_MIN}분 휴식 · 하루 -{SURGE_DAY_LOSS*100:.0f}%p 한도 · 시장 급락 시 중단 · 쿨다운 {SURGE_COOLDOWN_MIN}분 · 동시 {SURGE_MAX_OPEN}종목\n"
             f"• 대기 목록: 곧 움직일 후보(돌파 직전·수축 뒤 거래량 증가·BTC 선행)를 {SURGE_WL_TTL}분간 보관하고 적중률 집계"
