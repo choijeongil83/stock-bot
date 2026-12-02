@@ -55,8 +55,23 @@ except ImportError:
 #
 #  V1.8 종목 물어보기: 텔레그램에 종목을 보내면 실시간 신호와 같은 분석으로
 #   🟢사세요 / 🟡지켜보기 / 🔴사지 마세요 / ⚪자리 아님 + 이유 + "이렇게 되면 매수 자리"
+#  V1.9 실시간 진입 + 시장별 목표·손절 + 조건 완화
+#   1) ⚡실시간 진입: 1시간봉 마감을 기다리지 않고 '진행 중인 봉(1분봉으로 조립) + 1분 흐름'으로 1분마다 즉시 판단
+#      (과매도 반등=새 저점 멈춤+1분 평균선 위 / 돌파=1분 흐름 강+거래량). /실시간 으로 후보→확인→통과→발송 단계 확인
+#   2) 시장별 목표·손절: 코인 +5/-2.5, 주식 +3/-1.5 (1차 반익절은 목표의 50%). 동행 판단의 추적폭·조기매도도 손절폭에 비례
+#   3) 완화: 확률 문턱 30%→12%(실제 문턱은 기대값 +0.3%), 확률 상한(터치확률)은 원확률의 절반 아래로 못 깎음,
+#      후보 조건(연속하락 3봉·RSI 32·돌파 거래량 1.5배·수축 25%), 과매도 반등은 거래량 부족·장기 하락을 차단 근거로 안 침,
+#      자동 보류는 표본 80건·Z 2.0부터
+#   4) KIS 호출은 모든 스레드 합쳐 초당 약 16건 이하로 제한, 분석 명령(/분석)도 진행 중 봉 + 1분 확인 반영
+#   5) DB 파일 새 이름(quant_signal_v1_9.db): 목표·손절이 바뀌어 옛 학습 표본과 섞지 않음
+#
+#  V2.0 급등 단타 전용 (1시간봉 스윙은 기본 꺼짐: HOURLY_ENABLE=1 로 되살릴 수 있음)
+#   1) 1분봉 급등 엔진(섹션 15): 업비트 전체 시세 + 국내·미국 순위 API → 거래량 폭증·3분 상승·직전 고점 돌파·매수 우위
+#   2) 시장가 진입 알림 → 자동으로 따라가며(20초) 손절·이익 잠금·고점 추적·불발·윗꼬리 폭발·시간·장 마감 매도 알림 (반익절 없음)
+#   3) 방어: 연속 손절 휴식·하루 손실 한도·시장 급락 중단·쿨다운·동시 보유 상한, 차단 신호는 가상 추적해 효과 비교
+#   4) 대기 목록(곧 움직일 후보) + 적중률 집계, 거래량 기준 자동 조정, /급등 현황
 # ============================================================
-VERSION = "SIGNAL-V1.8.1-TOP50"
+VERSION = "SURGE-V2.0"
 app = Flask(__name__)
 UTC = timezone.utc
 KST = ZoneInfo("Asia/Seoul")
@@ -66,7 +81,8 @@ NYT = ZoneInfo("America/New_York")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 CHAT_ID = os.getenv("CHAT_ID", "").strip()        # 비어 있으면 처음 명령을 보낸 채팅방을 자동 등록 (V1.5.1)
 PORT = int(os.getenv("PORT", "10000"))
-DB_PATH = os.getenv("DB_PATH", "quant_signal_v1_4.db")          # 기존 학습 기록 그대로 이어 씀
+DB_PATH = os.getenv("DB_PATH", "quant_signal_v2_0.db")          # V2.0: 급등 단타용 새 파일 (옛 1시간봉 학습 기록과 분리)
+HOURLY_ENABLE = os.getenv("HOURLY_ENABLE", "0") == "1"            # V2.0: 1시간봉 스윙 신호 (기본 꺼짐)
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL_SECONDS", "900"))
 TIMEFRAME = "1h"
 
@@ -92,13 +108,43 @@ KIS_BASE = "https://openapi.koreainvestment.com:9443"
 KIS_SLEEP = float(os.getenv("KIS_SLEEP", "0.08"))              # 실전 초당 20건 한도 이내
 KIS_TOKEN = {"tok": None, "since": None, "last_try": 0.0}   # V1.5.2 토큰 메모리 보관
 KIS_STATS = defaultdict(int)
+_KIS_RL = {"lock": threading.Lock(), "last": 0.0}
+KIS_MIN_GAP = float(os.getenv("KIS_MIN_GAP", "0.06"))          # V1.9: 모든 스레드 합쳐 초당 약 16건 이하
+
+
+def _kis_throttle():
+    with _KIS_RL["lock"]:
+        wait = KIS_MIN_GAP - (time.time() - _KIS_RL["last"])
+        if wait > 0:
+            time.sleep(wait)
+        _KIS_RL["last"] = time.time()
 
 # --- 익절·손절·보유 ---
-TP1_PCT = float(os.getenv("TP1_PCT", "0.050"))
-PARTIAL_TP1 = os.getenv("PARTIAL_TP1", "1") == "1"           # V1.6: 1차 도달 시 절반 익절 (알림 안내와 채점 일치)
+PARTIAL_TP1 = os.getenv("PARTIAL_TP1", "0") == "1"           # V1.6: 1차 도달 시 절반 익절 (알림 안내와 채점 일치)
 BE_AFTER_TP1 = os.getenv("BE_AFTER_TP1", "1") == "1"         # V1.6: 1차 익절 후 남은 절반 손절선을 진입가로
-TP_PCT = float(os.getenv("TP_PCT", "0.100"))
-SL_PCT = float(os.getenv("SL_PCT", "0.045"))
+# V1.9: 시장별 목표·손절 (코인 +5/-2.5, 주식 +3/-1.5). 1차 반익절은 목표의 TP1_RATIO배 지점
+TP1_RATIO = float(os.getenv("TP1_RATIO", "0.5"))
+TP_V = {"upbit": float(os.getenv("TP_UPBIT", "0.05")), "kr_stock": float(os.getenv("TP_KR", "0.03")),
+        "us_stock": float(os.getenv("TP_US", "0.03"))}
+SL_V = {"upbit": float(os.getenv("SL_UPBIT", "0.025")), "kr_stock": float(os.getenv("SL_KR", "0.015")),
+        "us_stock": float(os.getenv("SL_US", "0.015"))}
+TP_PCT = float(os.getenv("TP_PCT", "0.05"))          # 시장을 모르는 곳의 기본값
+SL_PCT = float(os.getenv("SL_PCT", "0.025"))
+TP1_PCT = TP_PCT * TP1_RATIO
+
+
+def tp_of(v):
+    return TP_V.get(v, TP_PCT)
+
+
+def sl_of(v):
+    return SL_V.get(v, SL_PCT)
+
+
+def tp1_of(v):
+    return tp_of(v) * TP1_RATIO
+
+
 HOLD_BARS = {
     "upbit": int(os.getenv("HOLD_BARS_UPBIT", "72")),          # 72시간 = 3일
     "kr_stock": int(os.getenv("HOLD_BARS_KR", "21")),          # 하루 7봉 × 3거래일
@@ -112,8 +158,8 @@ FEE_SLIPPAGE = {
 }
 
 # --- 통계 검증·보정·자동 보류 ---
-MIN_RAW_PROB = float(os.getenv("MIN_RAW_PROB", "0.30"))
-MIN_NET_EV = float(os.getenv("MIN_NET_EV", "0.0080"))
+MIN_RAW_PROB = float(os.getenv("MIN_RAW_PROB", "0.12"))          # V1.9: 최소 안전선만 (실제 문턱은 기대값)
+MIN_NET_EV = float(os.getenv("MIN_NET_EV", "0.0030"))
 MAX_SIGNALS_PER_SCAN = int(os.getenv("MAX_SIGNALS_PER_SCAN", "5"))
 RS_SHRINK = float(os.getenv("RS_SHRINK", "10.0"))
 RS_VETO_Z = float(os.getenv("RS_VETO_Z", "1.4"))
@@ -124,8 +170,8 @@ CAL_L2 = float(os.getenv("CAL_L2", "10.0"))
 CAL_B_MIN, CAL_B_MAX = 0.2, 1.5
 
 TUNE_ENABLE = os.getenv("TUNE_ENABLE", "1") == "1"
-TUNE_CELL_MIN_N = int(os.getenv("TUNE_CELL_MIN_N", "40"))
-TUNE_Z = float(os.getenv("TUNE_Z", "1.8"))
+TUNE_CELL_MIN_N = int(os.getenv("TUNE_CELL_MIN_N", "80"))
+TUNE_Z = float(os.getenv("TUNE_Z", "2.0"))
 PERF_DAYS = int(os.getenv("PERF_DAYS", "90"))
 
 # --- E) 목표 도달 확률 ---
@@ -158,8 +204,21 @@ CORR_MAX = float(os.getenv("CORR_MAX", "0.75"))
 KELLY_FRAC = float(os.getenv("KELLY_FRAC", "0.25"))
 KELLY_CAP = float(os.getenv("KELLY_CAP", "0.15"))
 KELLY_SLOTS = float(os.getenv("KELLY_SLOTS", "8"))              # 동시에 들고 있을 수 있는 신호 수 → 켈리를 나눠 씀
-GRID_TP = (0.06, 0.08, 0.10, 0.12, 0.15)
-GRID_SL = (0.03, 0.045, 0.06)
+GRID_TP = (0.03, 0.04, 0.05, 0.07)
+GRID_SL = (0.015, 0.025, 0.035)
+GRID_BY = {"upbit": ((0.03, 0.04, 0.05, 0.07, 0.10), (0.015, 0.025, 0.035, 0.045)),
+           "kr_stock": ((0.02, 0.03, 0.04, 0.05), (0.01, 0.015, 0.02, 0.03)),
+           "us_stock": ((0.02, 0.03, 0.04, 0.05), (0.01, 0.015, 0.02, 0.03))}
+# V1.9 후보 진입 조건 (이전보다 완화)
+MR_STREAK = int(os.getenv("MR_STREAK", "3"))
+MR_RSI = float(os.getenv("MR_RSI", "32"))
+MR_Z = float(os.getenv("MR_Z", "-1.4"))
+BO_VOL = float(os.getenv("BO_VOL", "1.5"))
+BO_RS = float(os.getenv("BO_RS", "0.3"))
+SQ_PCT_MAX = float(os.getenv("SQ_PCT_MAX", "0.25"))
+SQ_VOL = float(os.getenv("SQ_VOL", "1.2"))
+PCAP_SOFT = float(os.getenv("PCAP_SOFT", "0.5"))               # 터치확률 상한이 원확률의 이 비율 아래로는 못 깎음 (반등 전략 보호)
+RT_SYMS = {}
 
 # --- 운영 ---
 DAILY_REPORT_HHMM = int(os.getenv("DAILY_REPORT_HHMM", "830"))
@@ -350,7 +409,7 @@ def init_db():
                 for tbl in ("signals", "shadow_signals"):
                     c.execute(f"""UPDATE {tbl} SET result='T' WHERE venue=? AND result IN ('W','L') AND net_ret IS NOT NULL
                                   AND ABS(net_ret-?)>0.0001 AND ABS(net_ret-?)>0.0001""",
-                              (v, round(TP_PCT - fee, 5), round(-SL_PCT - fee, 5)))
+                              (v, round(tp_of(v) - fee, 5), round(-sl_of(v) - fee, 5)))
             c.execute("INSERT OR REPLACE INTO tuner_state VALUES('mig_v15_timeout','1',?)", (datetime.now(UTC).isoformat(),))
 
 
@@ -548,6 +607,7 @@ class KISAdapter:
             tok = self._get_token(force=force)
             if not tok:
                 return None
+            _kis_throttle()
             hdr = {"content-type": "application/json; charset=utf-8", "authorization": f"Bearer {tok}",
                    "appkey": KIS_APP_KEY, "appsecret": KIS_APP_SECRET, "tr_id": tr_id, "custtype": "P"}
             try:
@@ -930,11 +990,11 @@ def extract_features(rows: list, rs_z: float, vol_z: float, bench_z: float, venu
     lr = np.diff(np.log(np.maximum(closes[-49:], 1e-12)))
     sig = float(np.std(lr)) or 1e-9
     hold = HOLD_BARS.get(venue, 72)
-    reach = math.log(1 + TP_PCT) / (sig * math.sqrt(hold))
+    reach = math.log(1 + tp_of(venue)) / (sig * math.sqrt(hold))
     p_cap = min(0.99, 2.0 * (1.0 - norm_cdf(reach)))   # 무작위 보행에서 +10%를 한 번이라도 찍을 확률 (상한)
 
     return {
-        "close": float(closes[-1]), "ts": rows[-1][0], "down_streak": down_streak,
+        "close": float(closes[-1]), "ts": rows[-1][0], "venue": venue, "down_streak": down_streak,
         "ema20_z": round(ema20_z, 3), "rsi": round(rsi, 2), "vol_ratio": round(vol_ratio, 3),
         "is_breakout": int(is_breakout), "rs_z": rs_z, "vol_z": vol_z, "bench_z": round(bench_z, 3),
         "trend_z": trend_z, "trend_slope": trend_slope, "above_ma100": (int(closes[-1] > ma100) if ma100 else None),
@@ -951,7 +1011,7 @@ def holistic_evaluate_long(setup: str, f: dict) -> dict:
     breakout_type = setup in ("MOM_BREAK", "SQUEEZE_BREAK")
 
     if setup == "MEAN_REV":
-        if f["down_streak"] >= 4 or f["rsi"] <= 30:
+        if f["down_streak"] >= MR_STREAK or f["rsi"] <= 30:
             support.add("price_action")
             pros.append(f"단기 과매도 ({f['down_streak']}연속 하락, RSI {f['rsi']:.0f})")
         if f["rev_candle"]:
@@ -974,14 +1034,14 @@ def holistic_evaluate_long(setup: str, f: dict) -> dict:
     if f["vol_ratio"] >= 1.5:
         support.add("volume_flow")
         pros.append(f"거래량 급증 ({f['vol_ratio']:.1f}배)")
-    elif f["vol_ratio"] < 0.65:
+    elif f["vol_ratio"] < 0.65 and setup != "MEAN_REV":      # V1.9: 과매도 반등은 거래량이 말라도 반대 근거로 안 침
         conflict.add("volume_flow")
         cons.append(f"거래량 부족 ({f['vol_ratio']:.1f}배)")
 
     if f["bench_z"] >= 0.5:
         support.add("market_regime")
         pros.append(f"시장 전체 상승 흐름 (지수 z={f['bench_z']:+.2f})")
-    elif f["bench_z"] <= -1.2:
+    elif f["bench_z"] <= (-2.0 if setup == "MEAN_REV" else -1.2):   # V1.9: 반등 전략은 시장이 많이 빠질 때만 반대
         conflict.add("market_regime")
         cons.append(f"시장 전체 급락세 (지수 z={f['bench_z']:+.2f})")
 
@@ -991,8 +1051,7 @@ def holistic_evaluate_long(setup: str, f: dict) -> dict:
             if f["above_ma100"] and f["trend_slope"] > 0:
                 support.add("trend")
                 pros.append("상승 추세 속 눌림목 (100봉 평균 위)")
-            elif f["trend_slope"] < -0.03:
-                conflict.add("trend")
+            elif f["trend_slope"] < -0.03:                  # V1.9: 경고만 (차단 근거로는 안 침 — 반등 전략은 원래 하락 뒤를 노림)
                 cons.append(f"장기 하락 추세 (100봉 기울기 {f['trend_slope']*100:+.1f}%) → 떨어지는 칼날 주의")
         elif breakout_type:
             if f["above_ma100"] and f["trend_slope"] > 0:
@@ -1016,7 +1075,7 @@ def holistic_evaluate_long(setup: str, f: dict) -> dict:
 
     # E) 변동성 부족
     if VOL_CAP_ENABLE and f["reach"] >= 2.0:
-        cons.append(f"목표 +{TP_PCT*100:.0f}%가 변동성 대비 먼 편 ({f['reach']:.1f}σ)")
+        cons.append(f"목표 +{tp_of(f.get('venue'))*100:.1f}%가 변동성 대비 먼 편 ({f['reach']:.1f}σ)")
 
     veto = (len(conflict) >= 2 and len(support) <= 1) or (abs(f["rs_z"]) >= RS_VETO_Z * 1.3 and "relative_strength" in conflict)
     if VOL_CAP_ENABLE and f["reach"] >= VOL_REACH_VETO:
@@ -1029,14 +1088,14 @@ def holistic_evaluate_long(setup: str, f: dict) -> dict:
 
 def scan_symbol_candidates(venue: str, symbol: str, f: dict, include_veto: bool = False) -> list:
     cands = []
-    if f["down_streak"] >= 4 or (f["rsi"] <= 29.0 and f["ema20_z"] <= -1.7):
+    if f["down_streak"] >= MR_STREAK or (f["rsi"] <= MR_RSI and f["ema20_z"] <= MR_Z):
         score = 0.12 + 0.04 * min(f["down_streak"], 6) + 0.08 * max(0.0, (32.0 - f["rsi"]) / 15.0) + 0.05 * min(f["vol_ratio"], 2.5)
         cands.append(("MEAN_REV", min(0.58, max(0.30, 0.37 + score * 0.35))))
-    if f["is_breakout"] and f["vol_ratio"] >= 1.7 and f["rs_z"] >= 0.4 and f["rsi"] < 72.0:
+    if f["is_breakout"] and f["vol_ratio"] >= BO_VOL and f["rs_z"] >= BO_RS and f["rsi"] < 72.0:
         score = 0.10 + 0.07 * min(f["vol_ratio"] - 1.0, 2.5) + 0.06 * min(f["rs_z"], 2.0)
         cands.append(("MOM_BREAK", min(0.57, max(0.30, 0.37 + score * 0.32))))
-    if f["sq_pct"] is not None and f["sq_pct"] <= 0.20 and f["above_bb"] and f["vol_ratio"] >= 1.3 and f["rsi"] < 75.0:
-        score = 0.10 + 0.06 * min(f["vol_ratio"] - 1.0, 2.0) + 0.10 * (0.20 - f["sq_pct"]) / 0.20
+    if f["sq_pct"] is not None and f["sq_pct"] <= SQ_PCT_MAX and f["above_bb"] and f["vol_ratio"] >= SQ_VOL and f["rsi"] < 75.0:
+        score = 0.10 + 0.06 * min(f["vol_ratio"] - 1.0, 2.0) + 0.10 * max(0.0, SQ_PCT_MAX - f["sq_pct"]) / SQ_PCT_MAX
         cands.append(("SQUEEZE_BREAK", min(0.55, max(0.30, 0.36 + score * 0.32))))
 
     out = []
@@ -1049,7 +1108,7 @@ def scan_symbol_candidates(venue: str, symbol: str, f: dict, include_veto: bool 
             continue
         raw_p += 0.01 * (hol["n_support"] - hol["n_conflict"])
         if VOL_CAP_ENABLE:
-            raw_p = min(raw_p, f["p_cap"])
+            raw_p = max(min(raw_p, f["p_cap"]), PCAP_SOFT * raw_p)   # V1.9: 터치확률 상한이 원확률의 절반 아래로는 못 깎음
         raw_p = min(0.60, max(0.05, raw_p))
         out.append({"venue": venue, "symbol": symbol, "setup": setup, "side": "LONG", "raw_prob": raw_p, "feat": f, "holistic": hol})
     return out
@@ -1157,13 +1216,14 @@ def cell_stats(force: bool = False) -> dict:
 def outcome_parts(venue: str, setup: str):
     """V1.6: (평균 익절 수익, 익절 외 손절 비율, 평균 손절 손실, 만기 평균) — 갭 청산이 반영된 실제 평균에 사전값을 섞음"""
     fee = FEE_SLIPPAGE.get(venue, 0.0015)
+    tp, tp1, sl = tp_of(venue), tp1_of(venue), sl_of(venue)
     s = cell_stats().get((venue, setup), {})
     W, L, T = s.get("W", 0), s.get("L", 0), s.get("T", 0)
     k = 10.0
     q_sl = (L + 0.6 * k) / (L + T + k)                                 # 익절 못 한 경우 중 손절 비율 (사전 60%)
-    w0 = (0.5 * TP1_PCT + 0.5 * TP_PCT) if (PARTIAL_TP1 and TP1_PCT < TP_PCT) else TP_PCT
+    w0 = (0.5 * tp1 + 0.5 * tp) if (PARTIAL_TP1 and tp1 < tp) else tp
     avg_w = (s.get("w_sum", 0.0) + (w0 - fee) * k) / (W + k)           # 반익절이면 사전값 +7.5%, 갭상승은 더 큼
-    avg_l = (s.get("l_sum", 0.0) + (-SL_PCT - fee) * k) / (L + k)      # 갭하락 손절이면 -4.5%보다 큼
+    avg_l = (s.get("l_sum", 0.0) + (-sl - fee) * k) / (L + k)          # 갭하락 손절이면 손절폭보다 큼
     avg_t = (s.get("t_sum", 0.0) + (-fee) * k) / (T + k)               # 만기 평균 수익률 (사전 -수수료)
     return avg_w, q_sl, avg_l, avg_t
 
@@ -1341,14 +1401,15 @@ def grade_triple_barrier(future: list, entry_price: float, venue: str, tp: float
        - 시가가 이미 손절선 아래(갭하락) → 시가로 청산 / 최종 익절가 위(갭상승) → 시가로 익절
        - 같은 봉에서 손절선과 목표가 둘 다 닿으면 보수적으로 손절, 1차 도달 봉에서는 옮긴 손절선을 적용하지 않음
        - 결과 W=최종 목표 도달, L=손절선(본절 포함) 청산, T=만기 / 청산방식: tp·gap_tp·sl·gap_sl·be·gap_be·time"""
-    tp = TP_PCT if tp is None else tp
-    sl = SL_PCT if sl is None else sl
+    tp = tp_of(venue) if tp is None else tp
+    sl = sl_of(venue) if sl is None else sl
+    tp1 = tp * TP1_RATIO
     partial, be = (PARTIAL_TP1, BE_AFTER_TP1) if plan is None else plan
-    partial = partial and TP1_PCT < tp
+    partial = partial and tp1 < tp
     fee = FEE_SLIPPAGE.get(venue, 0.0015)
     hold = HOLD_BARS.get(venue, 72)
     e = float(entry_price)
-    tp_price, tp1_price = e * (1.0 + tp), e * (1.0 + TP1_PCT)
+    tp_price, tp1_price = e * (1.0 + tp), e * (1.0 + tp1)
     stop = e * (1.0 - sl)
     realized, left, got1 = 0.0, 1.0, False
     mfe = mae = 0.0
@@ -1371,7 +1432,7 @@ def grade_triple_barrier(future: list, entry_price: float, venue: str, tp: float
             return done("L", stop, ts, "be" if got1 and be and stop >= e else "sl")
         new_stop = stop
         if partial and not got1 and high >= tp1_price:
-            realized, left, got1 = 0.5 * TP1_PCT, 0.5, True
+            realized, left, got1 = 0.5 * tp1, 0.5, True
             if be:
                 new_stop = e                             # 다음 봉부터 적용
         if high >= tp_price:
@@ -1389,15 +1450,16 @@ HOW_TXT = {"tp": "✅ 최종 목표 익절", "gap_tp": "✅ 갭상승 시가 익
            "be": "🔒 1차 반익절 후 본절 청산", "gap_be": "🔒 1차 반익절 후 갭하락 청산", "time": "⏱ 보유기간 만기 청산"}
 
 
-def review_tag(res: str, mfe, mae) -> str:
+def review_tag(res: str, mfe, mae, venue: str = "") -> str:
     """V1.6 복기: 😤털림 = 손절 전 1차 익절가(+5%)까지 갔었음 / 🍀아슬 = 익절 전 손절선 2/3까지 밀림"""
     if mfe is None or mae is None:
         return ""
-    if res == "L" and mfe >= TP1_PCT:
+    t1, sl_ = (tp1_of(venue), sl_of(venue)) if venue else (TP1_PCT, SL_PCT)
+    if res == "L" and mfe >= t1:
         return "🔒 반익절로 방어" if PARTIAL_TP1 else "😤 털림"
-    if res == "W" and mae <= -SL_PCT * 0.67:
+    if res == "W" and mae <= -sl_ * 0.67:
         return "🍀 아슬"
-    if res == "T" and mfe >= TP1_PCT:
+    if res == "T" and mfe >= t1:
         return "⏳ 1차 도달 후 만기"
     return ""
 
@@ -1430,7 +1492,7 @@ def grade_all_open():
         cd = f"\n• 보호조치: 동일 종목 <b>{SL_COOLDOWN_HOURS}시간 재진입 쿨다운</b>" if how in ("sl", "gap_sl") else ""
         if WATCH_ENABLE and _is_watched(sig_id):
             continue                                     # V1.7: 동행 모드가 매도 판단을 알리므로 고정 규칙 결과 알림은 생략 (채점·학습은 그대로)
-        tag = review_tag(res, mfe, mae)
+        tag = review_tag(res, mfe, mae, venue)
         rv = f"\n• 복기: 최고 {mfe*100:+.1f}% · 최저 {mae*100:+.1f}%" + (f" → <b>{tag}</b>" if tag else "")
         send_telegram(
             f"📢 <b>스윙 시그널 최종 결과</b>\n{icon} {vname} · <b>{html.escape(fmt_symbol(venue, symbol))}</b>\n"
@@ -1734,6 +1796,7 @@ def build_status_reply() -> str:
         f"• 학습 표본 {sh_n}건 (채점 완료 {sh_done}) · 보류 전략 {len(TUNER['block'])}개 · 기법 학습 채택 {len(FEAT_MODEL['models'])}개",
         f"• 과거 재현 학습: {BOOT['state']}",
         f"• 실시간 동행: {'켜짐' if WATCH_ENABLE else '꺼짐'} · 마지막 확인 {WATCH_STATS['last'] or '-'} · 오류 {WATCH_STATS['err']}",
+        f"• ⚡ 실시간 진입: {'켜짐' if RT_ENABLE else '꺼짐'} · 마지막 확인 {RT_STATS['last'] or '-'} · 발송 {RT_STATS['sent']} · 오류 {RT_STATS['err']}",
     ]
     if STATE["errors"]:
         lines.append("\n⚠️ 최근 오류")
@@ -1755,6 +1818,9 @@ def build_market_reply() -> str:
         lines.append(f"• 목록: {s.get('list_src', '-')} · 시세 확보 {s.get('candles_ok', 0)}/{s.get('symbols', 0)}")
         lines.append(f"• 분석 가능(30봉 이상) {s.get('analyzable', 0)}개 · 시장 흐름 z={s.get('bench_z', 0):+.2f}")
         lines.append(f"• 후보 {s.get('candidates', 0)} → 통과 {s.get('qualified', 0)} → 발송 {s.get('sent', 0)} (가격 이탈 제외 {s.get('drift', 0)})")
+        r = RT_STATS["venues"].get(v)
+        if r:
+            lines.append(f"• ⚡ 실시간({r['time']}): 종목 {r['symbols']} → 후보 {r['cands']} → 1분 확인 통과 {r['confirmed']} → 기준 통과 {r['passed']} → 발송 {r['sent']} ({r['secs']}초)")
         if s.get("warmup"):
             lines.append(f"• 데이터 쌓는 중: {s['warmup']}")
     return "\n".join(lines)
@@ -1806,7 +1872,7 @@ def build_open_reply() -> str:
             pass
         now_txt = f" | 현재 {fmt_price(v, live)} ({(live/ep-1)*100:+.1f}%)" if live else ""
         lines.append(f"{VENUE_META.get(v, ('', v))[0]} <b>{html.escape(fmt_symbol(v, sym))}</b> ({SETUP_NAME.get(st, st)})\n"
-                     f"  진입 {fmt_price(v, ep)}{now_txt}\n  1차 {fmt_price(v, tp1 or ep * (1 + TP1_PCT))} | 목표 {fmt_price(v, tp)} | 손절 {fmt_price(v, sl)}")
+                     f"  진입 {fmt_price(v, ep)}{now_txt}\n  1차 {fmt_price(v, tp1 or ep * (1 + tp1_of(v)))} | 목표 {fmt_price(v, tp)} | 손절 {fmt_price(v, sl)}")
     return "\n".join(lines)
 
 
@@ -1855,7 +1921,7 @@ def build_review_reply() -> str:
     for r in rows:
         by[(r[0], r[1])].append(r)
     lines = [f"🔎 <b>복기 (최근 {PERF_DAYS}일 전체 후보)</b>",
-             f"🔒/😤 = 손절선 청산 전 +{TP1_PCT*100:.0f}%까지 갔던 건 · 🍀아슬 = -{SL_PCT*0.67*100:.1f}%까지 밀렸다 익절",
+             f"🔒/😤 = 손절선 청산 전 1차 익절가(목표의 {TP1_RATIO*100:.0f}%)까지 갔던 건 · 🍀아슬 = 손절폭의 2/3까지 밀렸다 익절",
              "운용: " + ("1차 반익절" + (" + 본절" if BE_AFTER_TP1 else "") if PARTIAL_TP1 else "전량 목표·손절")]
     for (v, st), arr in sorted(by.items()):
         n = len(arr)
@@ -1864,10 +1930,10 @@ def build_review_reply() -> str:
         L = [r for r in arr if r[5] == "L"]
         W = [r for r in arr if r[5] == "W"]
         T = [r for r in arr if r[5] == "T"]
-        shaken = sum(1 for r in L if r[7] >= TP1_PCT)
-        close = sum(1 for r in W if r[8] <= -SL_PCT * 0.67)
+        shaken = sum(1 for r in L if r[7] >= tp1_of(v))
+        close = sum(1 for r in W if r[8] <= -sl_of(v) * 0.67)
         avg = sum(r[6] for r in arr) / n
-        gap_l = [r[6] for r in L if r[6] < -SL_PCT - FEE_SLIPPAGE.get(v, 0.0015) - 0.001]
+        gap_l = [r[6] for r in L if r[6] < -sl_of(v) - FEE_SLIPPAGE.get(v, 0.0015) - 0.001]
         be_n = sum(1 for r in L if r[6] > -0.01)
         lines.append(f"\n{VENUE_META.get(v, ('', v))[0]} <b>{VENUE_META.get(v, ('', v))[1]} {SETUP_NAME.get(st, st)}</b> · {n}건 · 평균 {avg*100:+.2f}%")
         lines.append(f"• 익절 {len(W)} (🍀{close}) · 손절선 청산 {len(L)} ({'🔒' if PARTIAL_TP1 else '😤'}{shaken}"
@@ -1880,8 +1946,8 @@ def build_review_reply() -> str:
             if best:
                 (btp, bsl, bavg), cur, plans = best
                 lines.append("• 운용 비교: " + " · ".join(f"{k} {x*100:+.2f}%" for k, x in plans))
-                if btp == TP_PCT and bsl == SL_PCT:
-                    lines.append(f"• 익절·손절 폭: 지금 설정(+{TP_PCT*100:.0f}/-{SL_PCT*100:.1f})이 가장 좋음")
+                if btp == tp_of(v) and bsl == sl_of(v):
+                    lines.append(f"• 익절·손절 폭: 지금 설정(+{tp_of(v)*100:.0f}/-{sl_of(v)*100:.1f})이 가장 좋음")
                 else:
                     lines.append(f"• 익절·손절 폭 시뮬: +{btp*100:.0f}/-{bsl*100:.1f}이면 평균 {bavg*100:+.2f}% (지금 {cur*100:+.2f}%)")
     lines += veto_audit_lines()
@@ -1929,8 +1995,10 @@ def tp_sl_grid(venue: str, arr: list):
     if len(paths) < 40:
         return None
     res = {}
-    for tp in GRID_TP:
-        for sl in GRID_SL:
+    gtp, gsl = GRID_BY.get(venue, (GRID_TP, GRID_SL))
+    gtp, gsl = sorted(set(gtp) | {tp_of(venue)}), sorted(set(gsl) | {sl_of(venue)})
+    for tp in gtp:
+        for sl in gsl:
             vals = [grade_triple_barrier(f, e, venue, tp, sl) for f, e in paths]
             vals = [x[1] for x in vals if x[0]]
             if vals:
@@ -1944,7 +2012,7 @@ def tp_sl_grid(venue: str, arr: list):
         vals = [x[1] for x in vals if x[0]]
         if vals:
             plans.append((name, sum(vals) / len(vals)))
-    return (btp, bsl, bavg), res.get((TP_PCT, SL_PCT), 0.0), plans
+    return (btp, bsl, bavg), res.get((tp_of(venue), sl_of(venue)), 0.0), plans
 
 
 def build_mix_reply() -> str:
@@ -1992,6 +2060,7 @@ HELP_TXT = ("🧭 <b>명령어</b>\n"
             "• /감시해제 종목 — 따라가기 중단\n"
             "• /분석 종목 — 사세요·지켜보기·사지 마세요 판단 (그냥 '삼성전자', 'BTC 사?'처럼 보내도 됨)\n"
             "• 샀다 [매수가] — 방금 '사세요' 받은 종목 동행 시작 (예: 샀다 · 샀다 71000 · BTC 샀다)\n"
+            "• /실시간 — 실시간 진입 단계 현황 (후보→확인→통과)\n"
             "• /테스트 — 알림 수신 테스트")
 
 
@@ -2076,6 +2145,10 @@ def telegram_command_loop():
                         send_telegram(cmd_watch_del(text))
                     elif cmd in ("/감시", "/add"):
                         send_telegram(cmd_watch_add(text))
+                    elif cmd in ("/급등", "/surge"):
+                        send_telegram(build_surge_reply())
+                    elif cmd in ("/실시간", "/rt"):
+                        send_telegram(build_rt_reply())
                     elif cmd in ("/테스트", "/test"):
                         send_telegram(f"🔔 알림 테스트 정상 ({datetime.now(KST).strftime('%H:%M:%S')})\n발송 대기 {TG_Q.qsize()}건 · 누적 발송 {TG_STATS['sent']}건")
                     elif cmd in ("/도움", "/help", "/start"):
@@ -2104,8 +2177,10 @@ def build_signal_message(sig: dict) -> str:
         top = sorted(sig["feat_used"], key=lambda t: -abs(t[1]))[:3]
         learn = "\n🧠 학습 보정: " + ", ".join(f"{FEAT_NAME.get(k, k)} {'↑' if b > 0 else '↓'}" for k, b in top)
     trend = f" · 추세 {f['trend_slope']*100:+.1f}%" if f.get("trend_slope") is not None else ""
+    if sig.get("rt_why"):
+        learn += f"\n⚡ 실시간 확인: {html.escape(sig['rt_why'])}"
     return (
-        f"🎯 <b>매수 [{sig['tier']}등급]</b>"
+        f"🎯 <b>{'⚡실시간 ' if sig.get('rt_why') else ''}매수 [{sig['tier']}등급]</b>"
         + (f" · 사셨으면 <b>샀다</b> (또는 '{html.escape(sig['symbol'].split('/')[0])} 샀다 매수가') → 1분마다 동행\n" if WATCH_ENABLE else "\n") +
         f"{icon} {vname} · <b>{html.escape(fmt_symbol(v, sig['symbol']))}</b>\n"
         f"• 전략: {SETUP_NAME.get(sig['setup'], sig['setup'])}\n"
@@ -2113,11 +2188,11 @@ def build_signal_message(sig: dict) -> str:
         f"• 진입 허용: <b>{fmt_price(v, sig['min_entry_price'])} ~ {fmt_price(v, sig['max_entry_price'])}</b>"
         f" (초과 시 추격 금지)\n"
         f"• 유효: <b>{sig['valid_until']} KST까지</b>\n"
-        f"• 1차 반익절: <b>{fmt_price(v, sig['tp1_price'])}</b> (+{TP1_PCT*100:.1f}%)"
+        f"• 1차 반익절: <b>{fmt_price(v, sig['tp1_price'])}</b> (+{tp1_of(v)*100:.1f}%)"
         + (" → 동행 중이면 흐름 보고 <b>대기/절반 매도</b> 알림\n" if WATCH_ENABLE
            else (" → 남은 절반 손절선을 <b>매수가로</b>\n" if PARTIAL_TP1 and BE_AFTER_TP1 else "\n")) +
-        f"• 최종 익절: <b>{fmt_price(v, sig['tp_price'])}</b> (+{TP_PCT*100:.1f}%)" + (" → 동행 중이면 추세 강할 때 대기 알림\n" if WATCH_ENABLE else "\n") +
-        f"• 손절: <b>{fmt_price(v, sig['sl_price'])}</b> (-{SL_PCT*100:.1f}%)\n"
+        f"• 최종 익절: <b>{fmt_price(v, sig['tp_price'])}</b> (+{tp_of(v)*100:.1f}%)" + (" → 동행 중이면 추세 강할 때 대기 알림\n" if WATCH_ENABLE else "\n") +
+        f"• 손절: <b>{fmt_price(v, sig['sl_price'])}</b> (-{sl_of(v)*100:.1f}%)\n"
         f"• 최대 보유: {HOLD_TEXT.get(v, '')}\n"
         f"• 익절 도달 확률: <b>{sig['cal_prob']*100:.1f}%</b> · 건당 순기대값 {sig['ev']*100:+.2f}%\n"
         f"• 권장 비중: <b>자금의 {sig.get('kelly', 0)*100:.0f}%</b> (1/4 켈리, 최대 {KELLY_CAP*100:.0f}%)\n\n"
@@ -2139,6 +2214,7 @@ def scan_venue(venue: str, now_kst: datetime, all_candidates: list):
         return
     t0 = time.time()
     symbols = adapter.get_symbols()
+    RT_SYMS[venue] = list(symbols)                       # V1.9: 실시간 진입 단계가 같은 종목 목록을 씀
     venue_candles, ok, err, resp = {}, 0, 0, 0
     for sym in symbols:
         try:
@@ -2288,7 +2364,7 @@ def scan_once():
         live_p = c["live_p"]
         c.update({
             "entry_price": live_p, "max_entry_price": live_p * (1 + MAX_CHASE_PCT), "min_entry_price": live_p * (1 - MAX_DROP_PCT),
-            "tp1_price": live_p * (1 + TP1_PCT), "tp_price": live_p * (1 + TP_PCT), "sl_price": live_p * (1 - SL_PCT),
+            "tp1_price": live_p * (1 + tp1_of(c["venue"])), "tp_price": live_p * (1 + tp_of(c["venue"])), "sl_price": live_p * (1 - sl_of(c["venue"])),
             "valid_until": (datetime.now(KST) + timedelta(minutes=SIGNAL_VALID_MINS)).strftime("%H:%M"),
             "kelly": kelly_weight(c["venue"], c["setup"], c["cal_prob"]),
         })
@@ -2320,7 +2396,7 @@ def daily_report_check():
         return
     state_set("daily_report_date", today)
     send_telegram("☀️ <b>일일 상태 보고</b>\n\n" + build_status_reply())
-    s = build_daily_summary()
+    s = build_daily_summary() if HOURLY_ENABLE else None
     if s:
         send_telegram(s)
 
@@ -2330,7 +2406,7 @@ def daily_report_check():
 # ============================================================
 @app.route("/")
 def index():
-    return f"{VERSION} running · /health /status /performance /autotune /learn"  # V1.6
+    return f"{VERSION} running · /health /status /surge /performance /autotune /learn"
 
 
 @app.route("/health")
@@ -2352,9 +2428,9 @@ def status_route():
         "telegram": dict(TG_STATS, queue=TG_Q.qsize()), "kis_token_ok": STATE["kis_token_ok"], "kis_token_err": STATE["kis_token_err"],
         "open_signals": open_n, "learning_samples": sh_n, "blocked": TUNER["block"],
         "feature_models": {st: {k: round(v[2], 3) for k, v in m["coef"].items()} for st, m in FEAT_MODEL["models"].items()},
-        "recent_errors": list(STATE["errors"]),
+        "recent_errors": list(STATE["errors"]), "surge": surge_status_json(),
         "config": {"top_n": {"upbit": CRYPTO_TOP_N, "kr_stock": KR_TOP_N, "us_stock": US_TOP_N}, "hold_bars": HOLD_BARS,
-                   "tp": TP_PCT, "sl": SL_PCT, "min_ev": MIN_NET_EV},
+                   "tp": TP_V, "sl": SL_V, "min_ev": MIN_NET_EV, "rt": RT_ENABLE},
     })
 
 
@@ -2392,16 +2468,23 @@ def background_loop():
     tok = "미사용"
     if any(v in VENUES for v in ("kr_stock", "us_stock")):
         tok = "정상" if ADAPTERS["kr_stock"]._get_token() else f"⚠️ 실패 ({STATE['kis_token_err']})"
-    send_telegram(
+    send_telegram(startup_message() if not HOURLY_ENABLE else
         f"🟢 <b>퀀트 스윙 봇 가동 ({VERSION})</b>\n"
         f"• 감시: 업비트 상위{CRYPTO_TOP_N} · 국내 상위{KR_TOP_N} · 미국 상위{US_TOP_N} (거래대금, ETF 제외)\n"
         f"• 전략: 과매도 반등 · 거래량 돌파 · 변동성 수축 돌파\n"
-        f"• 목표 +{TP_PCT*100:.0f}% / 손절 -{SL_PCT*100:.1f}% / 최대 3일(주식 거래일)\n"
+        f"• 목표/손절: 코인 +{TP_V['upbit']*100:.0f}/-{SL_V['upbit']*100:.1f}% · 주식 +{TP_V['kr_stock']*100:.0f}/-{SL_V['kr_stock']*100:.1f}% · 최대 3일(주식 거래일)\n"
+        f"• ⚡ 실시간 진입: 진행 중인 1시간봉 + 1분 흐름으로 즉시 판단 ({'켜짐' if RT_ENABLE else '꺼짐'})\n"
         f"• 한국투자 API: {tok}\n• 분산: 한 번에 시장당 {MAX_PER_VENUE_SCAN}건, 상관 {CORR_MAX:.2f}↑ 종목은 1건\n"
         f"• 과거 재현 학습: 첫 스캔 후 자동 시작 (끝나면 알림)\n"
         f"• 실시간 동행: '샀다' 보낸 종목을 1분마다 따라가며 대기·매도 판단 알림 (/동행 /감시)\n"
         f"• 종목 물어보기: 종목만 보내면 사세요/사지 마세요 판단 (예: 삼성전자, BTC 사?)\n"
         f"• 명령어: /분석 /상태 /시장 /동행 /감시 /추적 /성적 /보류 /학습 /복기 /쏠림 /테스트")
+    while not HOURLY_ENABLE:                                 # V2.0: 1시간봉 스캔·채점·재현 학습은 끔 (급등 엔진이 대신 일함)
+        time.sleep(1800)
+        try:
+            surge_tune()
+        except Exception as e:
+            note_error("급등 튜닝", e)
     while True:
         try:
             scan_once()
@@ -2439,8 +2522,12 @@ def start_background():
     threading.Thread(target=telegram_command_loop, daemon=True, name="tg-poll").start()
     threading.Thread(target=background_loop, daemon=True, name="scanner").start()
     threading.Thread(target=daily_report_loop, daemon=True, name="daily-report").start()
-    threading.Thread(target=boot_learning, daemon=True, name="boot-learning").start()
+    if HOURLY_ENABLE:
+        threading.Thread(target=boot_learning, daemon=True, name="boot-learning").start()
+        threading.Thread(target=rt_loop, daemon=True, name="realtime").start()
     threading.Thread(target=watch_loop, daemon=True, name="watch").start()
+    for i, v in enumerate(VENUES):
+        threading.Thread(target=surge_loop, args=(v, 12 + 4 * i), daemon=True, name=f"surge-{v}").start()
 
 
 # ============================================================
@@ -2456,8 +2543,11 @@ def start_background():
 #   - 동행 판단으로 끝낸 수익과 고정 규칙 수익을 /동행 에서 비교 (어느 쪽이 나은지 검증)
 # ============================================================
 WATCH_ENABLE = os.getenv("WATCH_ENABLE", "1") == "1"
-WATCH_EVERY = int(os.getenv("WATCH_EVERY", "60"))
-THESIS_PCT = float(os.getenv("THESIS_PCT", "0.025"))           # 진입 후 이만큼 밀리고 흐름 약하면 조기 매도
+WATCH_EVERY = int(os.getenv("WATCH_EVERY", "20"))
+THESIS_K = float(os.getenv("THESIS_K", "0.55"))                # V1.9: 손절폭의 이 비율만큼 밀리고 흐름 약하면 조기 매도
+TRAIL_START_K = float(os.getenv("TRAIL_START_K", "0.6"))        # 고점 수익이 1차 목표의 이 비율을 넘으면 추적 매도선 가동
+TRAIL_MIN_K = float(os.getenv("TRAIL_MIN_K", "0.33"))           # 추적 폭 하한·상한은 손절폭에 비례
+TRAIL_MAX_K = float(os.getenv("TRAIL_MAX_K", "0.90"))
 THESIS_MIN_MINS = int(os.getenv("THESIS_MIN_MINS", "30"))
 TRAIL_START = float(os.getenv("TRAIL_START", "0.03"))          # 고점 수익이 이만큼 넘으면 추적 매도선 가동
 TRAIL_K = float(os.getenv("TRAIL_K", "2.5"))                   # 추적 폭 = 1시간 변동성 × K
@@ -2472,15 +2562,20 @@ def init_watch_db():
             wid TEXT PRIMARY KEY, venue TEXT, symbol TEXT, setup TEXT, source TEXT, entry_price REAL, start_ts REAL,
             peak REAL, half INTEGER DEFAULT 0, half_px REAL, state TEXT, advice TEXT, advice_ts REAL,
             closed INTEGER DEFAULT 0, exit_px REAL, exit_ret REAL, exit_why TEXT, closed_ts REAL)""")
+        wcols = {r[1] for r in c.execute("PRAGMA table_info(watch)").fetchall()}
+        for col, ctype in (("kind", "TEXT"), ("stop_pct", "REAL")):
+            if col not in wcols:
+                c.execute(f"ALTER TABLE watch ADD COLUMN {col} {ctype}")
         c.execute("CREATE INDEX IF NOT EXISTS idx_watch_open ON watch(closed, venue)")
 
 
-def watch_add(venue: str, symbol: str, entry_price: float, setup: str = "", source: str = "signal", wid: str = None):
+def watch_add(venue: str, symbol: str, entry_price: float, setup: str = "", source: str = "signal", wid: str = None,
+              kind: str = "", stop_pct: float = None):
     wid = wid or f"{source}|{venue}|{symbol}|{int(time.time())}"
     with db() as c:
-        c.execute("""INSERT OR IGNORE INTO watch(wid, venue, symbol, setup, source, entry_price, start_ts, peak, state, advice, advice_ts)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                  (wid, venue, symbol, setup, source, float(entry_price), time.time(), float(entry_price), "new", "", 0.0))
+        c.execute("""INSERT OR IGNORE INTO watch(wid, venue, symbol, setup, source, entry_price, start_ts, peak, state, advice, advice_ts, kind, stop_pct)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  (wid, venue, symbol, setup, source, float(entry_price), time.time(), float(entry_price), "new", "", 0.0, kind, stop_pct))
     return wid
 
 
@@ -2578,40 +2673,47 @@ def minute_read(bars: list) -> dict:
 
 # ---------- 판단 ----------
 def watch_decide(w: dict, r: dict, now: float) -> tuple:
-    """(행동, 이유) 행동: sell_all / sell_half / hold_up / hold / none"""
+    """(행동, 이유) 행동: sell_all / sell_half / hold_up / hold / none  (V1.9: 목표·손절·추적폭을 시장별 값에 비례)"""
+    if w.get("kind") == "surge":                          # V2.0: 급등 단타 청산 규칙
+        return surge_exit(w, r, now)
     e, p, peak = w["entry_price"], r["p"], w["peak"]
+    v = w["venue"]
+    TP_, SL_, TP1_ = tp_of(v), sl_of(v), tp1_of(v)
     ret, peak_ret = p / e - 1, peak / e - 1
     mins = (now - w["start_ts"]) / 60.0
-    trail = min(TRAIL_MAX, max(TRAIL_MIN, TRAIL_K * r["sig_h"]))
-    if w["venue"] == "upbit":
+    trail = min(SL_ * TRAIL_MAX_K, max(SL_ * TRAIL_MIN_K, TRAIL_K * r["sig_h"]))
+    trail_start = TP1_ * TRAIL_START_K
+    if v == "upbit":
         expired = now - w["start_ts"] >= HOLD_BARS.get("upbit", 72) * 3600
     else:                                                # 주식: 거래일 3일 (주말 제외)
         d0 = datetime.fromtimestamp(w["start_ts"], KST).date()
         d1 = datetime.fromtimestamp(now, KST).date()
-        expired = int(np.busday_count(d0, d1)) >= round(HOLD_BARS.get(w["venue"], 21) / 7)
-    if ret <= -SL_PCT:
-        return "sell_all", f"손절선 -{SL_PCT*100:.1f}% 이탈"
+        expired = int(np.busday_count(d0, d1)) >= round(HOLD_BARS.get(v, 21) / 7)
+    if ret <= -SL_:
+        return "sell_all", f"손절선 -{SL_*100:.1f}% 이탈"
     if w["half"]:
         floor = max(e, peak * (1 - trail))
         if p <= floor:
             return "sell_all", ("본전까지 밀림 → 남은 절반 정리 (앞서 판 절반으로 수익 확보)" if p <= e
                                 else f"고점 대비 -{trail*100:.1f}% 밀림 → 다 올랐다, 남은 절반 매도")
-    elif peak_ret >= TRAIL_START and p <= peak * (1 - trail):
-        return "sell_all", (f"고점 +{peak_ret*100:.1f}%에서 -{trail*100:.1f}% 밀림 → 다 올랐다, 매도" if peak_ret >= TP1_PCT
+    elif peak_ret >= trail_start and p <= peak * (1 - trail):
+        return "sell_all", (f"고점 +{peak_ret*100:.1f}%에서 -{trail*100:.1f}% 밀림 → 다 올랐다, 매도" if peak_ret >= TP1_
                             else f"+{peak_ret*100:.1f}%까지 갔다가 -{trail*100:.1f}% 꺾임 → 상승 끝, 매도")
-    if ret >= 0.03 and r["rsi_prev"] >= 80 and r["vsurge"] >= 3 and r["reversal"]:
+    if ret >= TP_ * 0.3 and r["rsi_prev"] >= 80 and r["vsurge"] >= 3 and r["reversal"]:
         return "sell_all", f"과열 (1분 RSI {r['rsi_prev']:.0f}, 거래량 {r['vsurge']:.1f}배 급증 뒤 반전) → 매도"
-    if mins >= THESIS_MIN_MINS and not w["half"] and ret <= -THESIS_PCT and r["mom"] == "약":
+    if mins >= THESIS_MIN_MINS and not w["half"] and ret <= -SL_ * THESIS_K and r["mom"] == "약":
         return "sell_all", f"{ret*100:+.1f}%에 흐름도 약함 → 아니다 싶으면 매도 (손절선 전에 정리)"
     if expired:
         return "sell_all", "보유기간 끝 → 정리"
-    if ret >= TP_PCT:
+    if ret >= TP_:
         if r["mom"] == "강":
-            return "hold_up", f"목표 +{TP_PCT*100:.0f}% 넘었지만 추세 강함 → 대기 (고점 -{trail*100:.1f}% 밀리면 매도)"
-        return "sell_all", f"목표 +{TP_PCT*100:.0f}% 도달, 추세 둔화 → 매도"
-    if ret >= TP1_PCT and not w["half"]:
+            return "hold_up", f"목표 +{TP_*100:.0f}% 넘었지만 추세 강함 → 대기 (고점 -{trail*100:.1f}% 밀리면 매도)"
+        return "sell_all", f"목표 +{TP_*100:.0f}% 도달, 추세 둔화 → 매도"
+    if ret >= TP1_ and not w["half"]:
         if r["mom"] == "강":
             return "hold_up", f"+{ret*100:.1f}%, 상승 흐름 강함 → 더 오를 수 있으니 대기"
+        if not PARTIAL_TP1:                                # V2.0: 반익절 없음 → 전량
+            return "sell_all", f"+{ret*100:.1f}%, 흐름 둔화 → 매도"
         return "sell_half", f"+{ret*100:.1f}%, 흐름 둔화 → 절반 매도, 나머지는 본전 보호"
     if r["mom"] == "강" and ret > 0:
         return "hold", "상승 흐름 유지 → 대기"
@@ -2619,6 +2721,8 @@ def watch_decide(w: dict, r: dict, now: float) -> tuple:
 
 
 def _watch_msg(w, act, why, r):
+    if w.get("kind") == "surge":
+        return _surge_watch_msg(w, act, why, r)
     v = w["venue"]
     icon = VENUE_META.get(v, ("", v))[0]
     head = {"sell_all": "🔴 <b>매도</b>", "sell_half": "🟡 <b>절반 매도</b>", "hold_up": "🟢 <b>대기 (더 오를 여지)</b>",
@@ -2635,15 +2739,18 @@ def _watch_msg(w, act, why, r):
 
 def watch_tick():
     with db() as c:
-        rows = c.execute("""SELECT wid, venue, symbol, setup, source, entry_price, start_ts, peak, half, half_px, state, advice, advice_ts
+        rows = c.execute("""SELECT wid, venue, symbol, setup, source, entry_price, start_ts, peak, half, half_px, state, advice, advice_ts, kind, stop_pct
                             FROM watch WHERE closed=0""").fetchall()
-    cols = ("wid", "venue", "symbol", "setup", "source", "entry_price", "start_ts", "peak", "half", "half_px", "state", "advice", "advice_ts")
+    cols = ("wid", "venue", "symbol", "setup", "source", "entry_price", "start_ts", "peak", "half", "half_px", "state", "advice", "advice_ts", "kind", "stop_pct")
     now = time.time()
     now_kst = datetime.now(KST)
     for row in rows:
         w = dict(zip(cols, row))
         try:
             if not watch_market_open(w["venue"], now_kst):
+                if w.get("kind") == "surge" and w["venue"] != "upbit" and now - w["start_ts"] > 6 * 3600:
+                    with db() as c:                          # 장이 닫힌 채로 남은 급등 추적은 정리 (성적 집계 제외)
+                        c.execute("UPDATE watch SET closed=1, exit_why='장 마감 후 자동 종료', closed_ts=? WHERE wid=?", (now, w["wid"]))
                 continue
             bars = _fetch_minutes(w["venue"], w["symbol"], 60)
             bars = [b for b in bars if b[4] > 0]
@@ -2651,17 +2758,20 @@ def watch_tick():
                 continue
             if len(bars) < 16:                               # 장 시작 직후: 흐름은 못 읽어도 손절선·갭은 확인
                 p0 = bars[-1][4]
-                if p0 / w["entry_price"] - 1 > -SL_PCT:
+                if p0 / w["entry_price"] - 1 > -sl_of(w["venue"]):
                     continue
                 bars = [bars[0]] * (16 - len(bars)) + bars
             r = minute_read(bars)
+            r["bars"] = bars
             since = [b for b in bars if b[0] + 60 > w["start_ts"]]
-            w["peak"] = max([w["peak"]] + [b[2] for b in since])
+            w["peak"] = max([w["peak"]] + [(b[4] if w.get("kind") == "surge" else b[2]) for b in since])   # 급등: 종가 기준 고점(윗꼬리 한 번에 속지 않게)
             act, why = watch_decide(w, r, now)
             upd = {"peak": w["peak"]}
             send = False
             if act in ("sell_all", "sell_half"):
                 send = True
+            if w["source"] == "virtual":                     # 가상 추적(차단된 신호)은 알림 없이 기록만
+                send = False
             elif act in ("hold_up", "hold") and act != w["state"] and now - (w["advice_ts"] or 0) >= WATCH_MSG_GAP:
                 send = act == "hold_up" or w["state"] in ("weak",)   # 단순 '대기'는 약세에서 회복했을 때만 알림
             if act == "sell_half":
@@ -2669,16 +2779,18 @@ def watch_tick():
             elif act == "sell_all":
                 half_r = (w["half_px"] / w["entry_price"] - 1) if w["half"] else None
                 rr = r["p"] / w["entry_price"] - 1
-                net = (0.5 * half_r + 0.5 * rr if half_r is not None else rr) - FEE_SLIPPAGE.get(w["venue"], 0.0015)
+                net = (0.5 * half_r + 0.5 * rr if half_r is not None else rr) - (SG_FEE[w["venue"]] if w.get("kind") == "surge" else FEE_SLIPPAGE.get(w["venue"], 0.0015))
                 upd.update({"closed": 1, "exit_px": r["p"], "exit_ret": round(net, 5), "exit_why": why, "closed_ts": now, "state": "closed"})
             elif act in ("hold_up", "hold"):
                 upd["state"] = act
-            elif r["mom"] == "약":
+            elif r["mom"] == "약" and w.get("kind") != "surge":
                 upd["state"] = "weak"
             if send:
                 upd.update({"advice": why, "advice_ts": now})
                 msg = _watch_msg(w, act, why, r)
-                if act == "sell_all":
+                if act == "sell_all" and w.get("kind") == "surge":
+                    msg += f"\n• 예상 결과 <b>{upd['exit_ret']*100:+.2f}%</b> (수수료·슬리피지 {SG_FEE[w['venue']]*100:.2f}% 반영) · 시장가로 정리하세요"
+                elif act == "sell_all":
                     msg += f"\n• 동행 결과: <b>{upd['exit_ret']*100:+.2f}%</b> (수수료 차감" + (", 절반은 앞서 매도" if w["half"] else "") + ")"
                     msg += f"\n• 따라가기 종료 · 계속 들고 가시면 /감시 {html.escape(w['symbol'].split('/')[0])} {w['entry_price']:g}"
                 send_telegram(msg)
@@ -2746,7 +2858,7 @@ def cmd_watch_add(text: str) -> str:
     watch_add(v, sym, price, source="manual")
     return (f"👀 <b>동행 시작</b> {VENUE_META[v][0]} {html.escape(fmt_symbol(v, sym))}\n"
             f"• 매수가 {fmt_price(v, price)} · 1분마다 확인, 판단이 바뀔 때만 알림\n"
-            f"• 손절선 -{SL_PCT*100:.1f}% · 1차 +{TP1_PCT*100:.0f}% · 목표 +{TP_PCT*100:.0f}% (흐름 강하면 대기 권고)")
+            f"• 손절선 -{sl_of(v)*100:.1f}% · 1차 +{tp1_of(v)*100:.1f}% · 목표 +{tp_of(v)*100:.1f}% (흐름 강하면 대기 권고)")
 
 
 def cmd_watch_del(text: str) -> str:
@@ -2826,22 +2938,22 @@ def _how_to_buy(f: dict) -> list:
     """자리가 아닐 때: 각 전략이 되려면 무엇이 필요한지"""
     out = []
     need = []
-    if f["down_streak"] < 4:
-        need.append(f"{4 - f['down_streak']}봉 더 연속 하락")
-    if f["rsi"] > 29:
-        need.append(f"RSI {f['rsi']:.0f}→29 이하")
+    if f["down_streak"] < MR_STREAK:
+        need.append(f"{MR_STREAK - f['down_streak']}봉 더 연속 하락")
+    if f["rsi"] > MR_RSI:
+        need.append(f"RSI {f['rsi']:.0f}→{MR_RSI:.0f} 이하")
     out.append("• 과매도 반등: " + (" 또는 ".join(need) if need else "조건 근접"))
     hi20 = f.get("hi20")
     b = []
     if not f["is_breakout"]:
         b.append(f"20봉 고점 {hi20} 돌파" if hi20 else "20봉 고점 돌파")
-    if f["vol_ratio"] < 1.7:
-        b.append(f"거래량 {f['vol_ratio']:.1f}→1.7배 이상")
-    if f["rs_z"] < 0.4:
-        b.append(f"상대강도 {f['rs_z']:+.2f}→+0.40 이상")
+    if f["vol_ratio"] < BO_VOL:
+        b.append(f"거래량 {f['vol_ratio']:.1f}→{BO_VOL:.1f}배 이상")
+    if f["rs_z"] < BO_RS:
+        b.append(f"상대강도 {f['rs_z']:+.2f}→{BO_RS:+.2f} 이상")
     out.append("• 거래량 돌파: " + (", ".join(b) if b else "조건 근접"))
     if f.get("sq_pct") is not None:
-        out.append(f"• 수축 돌파: 변동성 수축 하위 {f['sq_pct']*100:.0f}% (20% 이하 + 볼린저 상단 돌파 필요)")
+        out.append(f"• 수축 돌파: 변동성 수축 하위 {f['sq_pct']*100:.0f}% ({SQ_PCT_MAX*100:.0f}% 이하 + 볼린저 상단 돌파 필요)")
     return out
 
 
@@ -2858,6 +2970,14 @@ def analyze_symbol(v: str, sym: str) -> str:
             bench_rows = load_candles(v, BENCH[v], 220)
         except Exception:
             pass
+    try:                                                 # V1.9: 장중이면 진행 중인 1시간봉까지 반영
+        if watch_market_open(v, datetime.now(KST)):
+            _mb = [b for b in _fetch_minutes_deep(v, sym, 70) if b[4] > 0]
+            _pb = _partial_bar(v, _mb, time.time()) if _mb and time.time() - _mb[-1][0] <= 600 else None
+            if _pb and rows[-1][0] < _pb[0][0]:
+                rows = rows + [_pb[0]]
+    except Exception as e:
+        note_error(f"분석 진행봉 {sym}", e)
     bench_z = market_regime_z(bench_rows if BENCH[v] != sym else rows)
     rs_z, vol_z = _venue_cross(v, sym, rows)
     f = extract_features(rows, rs_z, vol_z, bench_z, v)
@@ -2881,12 +3001,12 @@ def analyze_symbol(v: str, sym: str) -> str:
     except Exception:
         pass
     drift = (live / f["close"] - 1) if live else 0.0
-    mr = None
+    mr, mbars = None, None
     try:
         if watch_market_open(v, datetime.now(KST)):
-            mb = [b for b in _fetch_minutes(v, sym, 60) if b[4] > 0]
+            mb = [b for b in _fetch_minutes_deep(v, sym, 70) if b[4] > 0]
             if len(mb) >= 16 and time.time() - mb[-1][0] <= 600:
-                mr = minute_read(mb)
+                mr, mbars = minute_read(mb), mb
     except Exception:
         pass
 
@@ -2902,6 +3022,8 @@ def analyze_symbol(v: str, sym: str) -> str:
             verdict, why = "🟡 <b>지켜보기</b>", [f"신호 봉 마감가보다 {drift*100:+.1f}% 더 빠지는 중 → 바닥 확인 후"]
         elif mr and mr["mom"] == "약" and best["setup"] != "MEAN_REV":
             verdict, why = "🟡 <b>지켜보기</b>", [f"돌파 자리인데 지금 1분 흐름이 약함 (15분 {mr['m15']*100:+.1f}%)"]
+        elif mr and mbars and not rt_confirm(best["setup"], f, mbars, mr)[0]:
+            verdict, why = "🟡 <b>지켜보기</b>", [f"자리는 맞는데 지금 1분 흐름은 '{rt_confirm(best['setup'], f, mbars, mr)[1]}' → 확인되면 진입"]
         else:
             verdict = "🟢 <b>사세요</b>"
             why = [f"{SETUP_NAME[best['setup']]} · 익절 도달 확률 {best['cal_prob']*100:.0f}% · 건당 기대값 {best['ev']*100:+.2f}%"]
@@ -2932,7 +3054,7 @@ def analyze_symbol(v: str, sym: str) -> str:
     px = live or f["close"]
     if verdict.startswith("🟢"):
         lines += [f"• 매수 기준가 {fmt_price(v, px)} (허용 {fmt_price(v, px*(1-MAX_DROP_PCT))} ~ {fmt_price(v, px*(1+MAX_CHASE_PCT))})",
-                  f"• 1차 {fmt_price(v, px*(1+TP1_PCT))} · 목표 {fmt_price(v, px*(1+TP_PCT))} · 손절 {fmt_price(v, px*(1-SL_PCT))}",
+                  f"• 1차 {fmt_price(v, px*(1+tp1_of(v)))} · 목표 {fmt_price(v, px*(1+tp_of(v)))} · 손절 {fmt_price(v, px*(1-sl_of(v)))}",
                   f"• 권장 비중 자금의 {kelly_weight(v, best['setup'], best['cal_prob'])*100:.0f}%",
                   "• 사셨으면 → <b>샀다</b> (또는 '샀다 매수가') 보내 주세요. 1분마다 대기·매도 알려드림"]
         set_last_ctx(v, sym, px, best["setup"])
@@ -2985,9 +3107,11 @@ def ask_handle(text: str):
 
     def run():
         try:
-            if v == "kr_stock" and len(load_candles(v, sym, 120)) < 120:
+            if HOURLY_ENABLE and v == "kr_stock" and len(load_candles(v, sym, 120)) < 120:
                 send_telegram(f"🔍 {html.escape(fmt_symbol(v, sym))} 과거 시세 받는 중… (10~20초)")
-            send_telegram(analyze_symbol(v, sym))
+            if HOURLY_ENABLE:
+                send_telegram(analyze_symbol(v, sym))
+            send_telegram(analyze_surge(v, sym))
         except Exception as e:
             note_error(f"분석 {q}", e)
             send_telegram(f"⚠️ 분석 중 오류: {html.escape(str(e)[:150])}")
@@ -3076,7 +3200,7 @@ def bought_handle(text: str) -> bool:
             chase = f"\n• ⚠️ 진입 허용가({fmt_price(v, mx[0])})보다 비싸게 사셨어요 → 손절·목표는 매수가 기준으로 따라가요"
     send_telegram(f"👀 <b>동행 시작</b> {VENUE_META[v][0]} <b>{html.escape(fmt_symbol(v, sym))}</b>\n"
                   f"• 매수가 {fmt_price(v, price)} · 1분마다 확인, 대기·절반 매도·매도 판단이 바뀔 때 알림\n"
-                  f"• 손절선 {fmt_price(v, price*(1-SL_PCT))} · 1차 {fmt_price(v, price*(1+TP1_PCT))} · 목표 {fmt_price(v, price*(1+TP_PCT))}\n"
+                  f"• 손절선 {fmt_price(v, price*(1-sl_of(v)))} · 1차 {fmt_price(v, price*(1+tp1_of(v)))} · 목표 {fmt_price(v, price*(1+tp_of(v)))}\n"
                   f"• 매수가가 다르면 '샀다 가격'으로 다시 보내면 고쳐져요 · 그만 따라가기: /감시해제 {html.escape(sym.split('/')[0])}" + chase)
     return True
 
@@ -3096,8 +3220,1144 @@ def _recent_open_signal():
     return r[0], r[1], r[2], r[3]
 
 
+
+# ============================================================
+# 14. V1.9 실시간 진입: 마감을 기다리지 않고 "진행 중인 1시간봉 + 1분 흐름"으로 즉시 판단
+#   1단계(자리): 닫힌 1시간봉 + 지금 진행 중인 봉(1분봉으로 조립, 거래량은 시간 비례 환산)으로 같은 전략 조건 판단
+#   2단계(타이밍): 1분 흐름이 지금 진입을 받쳐 주는지 확인
+#       · 과매도 반등: 최근 5분 저점이 직전 10분 저점보다 높고(새 저점 멈춤) 1분 평균선 위
+#       · 돌파: 1분 흐름 강 + 거래량 붙음 + 과열 아님
+#   통과하면 15분 스캔을 기다리지 않고 바로 알림. 기대값·보류·쿨다운·상관·동시 보유 상한은 그대로 적용
+# ============================================================
+RT_ENABLE = os.getenv("RT_ENABLE", "0") == "1"
+RT_EVERY = int(os.getenv("RT_EVERY", "60"))
+RT_MAX_PER_CYCLE = int(os.getenv("RT_MAX_PER_CYCLE", "1"))     # 1분 확인마다 시장당 새 신호 최대
+RT_MAX_OPEN = int(os.getenv("RT_MAX_OPEN", "8"))               # 시장당 동시 추적 신호 상한
+RT_MIN_MINUTES = int(os.getenv("RT_MIN_MINUTES", "3"))         # 진행 중 봉을 쓰려면 최소 이만큼의 분봉
+RT_STATS = {"loops": 0, "last": None, "err": 0, "sent": 0, "venues": {}}
+RT_REFRESH = {}
+
+
+def _bar_start_epoch(venue: str, now_ts: float) -> float:
+    """지금 진행 중인 1시간봉의 시작 시각(epoch초)"""
+    if venue == "upbit":
+        return now_ts - now_ts % 3600
+    if venue == "kr_stock":
+        dt = datetime.fromtimestamp(now_ts, KST)
+        return dt.replace(hour=min(dt.hour, 15), minute=0, second=0, microsecond=0).timestamp()
+    ny = datetime.fromtimestamp(now_ts, NYT)                   # 미국 1시간봉은 9:30 기준 30분 경계
+    st = ny.replace(minute=30, second=0, microsecond=0)
+    if ny.minute < 30:
+        st -= timedelta(hours=1)
+    return st.timestamp()
+
+
+def _fetch_minutes_deep(venue: str, sym: str, n: int = 70) -> list:
+    """[(epoch초, o, h, l, c, v)] — 국내는 한 번에 30개뿐이라 최대 3번 거슬러 받음"""
+    if venue != "kr_stock":
+        return _fetch_minutes(venue, sym, n)
+    ad = ADAPTERS[venue]
+    now = datetime.now(KST)
+    today = now.strftime("%Y%m%d")
+    t = min(now, now.replace(hour=15, minute=30, second=0, microsecond=0))
+    mins = {}
+    for _ in range(3):
+        rows = [r for r in ad._kr_minute_page(sym, t.strftime("%H%M%S")) if r[0] == today]
+        if not rows:
+            break
+        for r in rows:
+            mins[r[1]] = r
+        et = datetime.strptime(today + min(r[1] for r in rows), "%Y%m%d%H%M%S").replace(tzinfo=KST)
+        if len(mins) >= n or et <= now.replace(hour=9, minute=1, second=0, microsecond=0):
+            break
+        nt = et - timedelta(minutes=1)
+        if nt >= t:
+            break
+        t = nt
+    out = []
+    for tm in sorted(mins):
+        d, t_, o, h, l, c, v = mins[tm]
+        try:
+            out.append((datetime.strptime(d + t_, "%Y%m%d%H%M%S").replace(tzinfo=KST).timestamp(), o, h, l, c, v))
+        except Exception:
+            continue
+    return out[-n:]
+
+
+def _partial_bar(venue: str, bars: list, now_ts: float):
+    """분봉으로 '지금 진행 중인 1시간봉'을 조립 → ((ts, o, h, l, c, v), 시작epoch) / 분봉이 모자라면 None.
+       거래량은 경과 시간으로 1시간 환산 (최대 6배) — 봉 초반에 거래량이 작게 보이는 왜곡 방지"""
+    st = _bar_start_epoch(venue, now_ts)
+    cur = [b for b in bars if b[0] >= st and b[4] > 0]
+    if len(cur) < RT_MIN_MINUTES:
+        return None
+    el = max(1.0, (now_ts - st) / 60.0)
+    vol = sum(b[5] for b in cur) * min(6.0, 60.0 / el)
+    ts = datetime.fromtimestamp(st, UTC).isoformat()
+    return (ts, cur[0][1], max(b[2] for b in cur), min(b[3] for b in cur), cur[-1][4], vol), st
+
+
+def rt_confirm(setup: str, f: dict, bars: list, mr: dict):
+    """2단계: 1분 흐름이 지금 진입을 받쳐 주는가 → (통과, 설명)"""
+    if len(bars) < 16:
+        return False, "분봉 부족"
+    cl, lo = [b[4] for b in bars], [b[3] for b in bars]
+    e9 = _ema(cl[-30:], 9)
+    if setup == "MEAN_REV":
+        higher_low = min(lo[-5:]) > min(lo[-15:-5])
+        if higher_low and cl[-1] >= e9 and not (mr["reversal"] and mr["mom"] == "약"):
+            return True, "최근 5분 저점이 올라가고 1분 평균선 위 (바닥 확인, 반등 시작)"
+        if not higher_low:
+            return False, "아직 새 저점을 낮추는 중"
+        return False, "1분 평균선 아래 (반등 힘 부족)"
+    if mr["mom"] == "강" and mr["vsurge"] >= 1.3 and f["rsi"] < 78 and not mr["reversal"]:
+        return True, f"돌파와 함께 1분 흐름 강함 (최근 거래량 {mr['vsurge']:.1f}배)"
+    if mr["mom"] != "강":
+        return False, "1분 흐름이 아직 강하지 않음"
+    return False, "거래량이 아직 안 붙음" if mr["vsurge"] < 1.3 else "과열·반전 조짐"
+
+
+def rt_scan_venue(venue: str, now_kst: datetime):
+    ad = ADAPTERS[venue]
+    if ad.market_phase(now_kst) != "open":
+        return
+    symbols = RT_SYMS.get(venue) or []
+    if not symbols:
+        return
+    t0 = time.time()
+    now_ts = t0
+    bench_sym = BENCH[venue]
+    hour_id = int(_bar_start_epoch(venue, now_ts))
+    el = (now_ts - hour_id) / 60.0
+    rows_map, bars_map = {}, {}
+    for sym in symbols:
+        try:
+            if RT_REFRESH.get((venue, sym)) != hour_id:   # 봉이 바뀐 직후 한 번: 방금 마감된 봉 확보
+                new = ad.fetch_ohlcv(sym)
+                if new:
+                    store_candles(venue, sym, new)
+                if new or el >= 5:
+                    RT_REFRESH[(venue, sym)] = hour_id
+            closed = load_candles(venue, sym, 220)
+            if len(closed) < 30:
+                continue
+            bars = [b for b in _fetch_minutes_deep(venue, sym, 70) if b[4] > 0]
+            if not bars or now_ts - bars[-1][0] > 600:  # 10분 넘게 새 분봉 없음 → 거래정지·지연
+                continue
+            pb = _partial_bar(venue, bars, now_ts)
+            rows = closed + [pb[0]] if (pb and closed[-1][0] < pb[0][0]) else closed
+            rows_map[sym], bars_map[sym] = rows, bars
+            time.sleep(0.12 if venue == "upbit" else KIS_SLEEP)
+        except Exception as e:
+            RT_STATS["err"] += 1
+            note_error(f"실시간 {venue} {sym}", e)
+    vs = {"time": now_kst.strftime("%H:%M"), "symbols": len(rows_map), "cands": 0, "confirmed": 0, "passed": 0, "sent": 0,
+          "secs": 0}
+    RT_STATS["venues"][venue] = vs
+    if len(rows_map) < 4:
+        vs["secs"] = round(time.time() - t0)
+        return
+    rs_map = compute_cross_sectional_rs(rows_map, bench_sym)
+    bench_z = market_regime_z(rows_map.get(bench_sym) or load_candles(venue, bench_sym, 220))
+    load_tuner()
+    passed = []
+    for sym, rows in rows_map.items():
+        if sym == bench_sym and venue != "upbit":
+            continue
+        if has_open_signal(venue, sym) or is_in_sl_cooldown(venue, sym):
+            continue
+        rs_z, vol_z = rs_map.get(sym, (0.0, 0.0))
+        f = extract_features(rows, rs_z, vol_z, bench_z, venue)
+        if not f:
+            continue
+        for c in scan_symbol_candidates(venue, sym, f):
+            vs["cands"] += 1
+            bars = bars_map[sym]
+            mr = minute_read(bars)
+            ok, why = rt_confirm(c["setup"], f, bars, mr)
+            if not ok:
+                continue
+            vs["confirmed"] += 1
+            cal_p, used = calibrate_prob(venue, c["setup"], c["side"], c["raw_prob"], f)
+            ev = calc_expected_value(venue, c["setup"], cal_p)
+            last_closed = last_candle_ts(venue, sym) or f["ts"]
+            c.update({"cal_prob": cal_p, "feat_used": used, "ev": ev, "rt_why": why, "live_p": float(bars[-1][4]),
+                      "entry_ts": last_closed, "sig_id": f"{venue}|{sym}|{c['setup']}|rt|{hour_id}"})
+            if not has_open_shadow(venue, sym, c["setup"]):     # 학습 표본: 1분 확인까지 통과한 후보
+                with db() as conn:
+                    conn.execute("""INSERT OR IGNORE INTO shadow_signals
+                                    (sig_id, venue, symbol, side, setup, entry_ts, entry_price, raw_prob, feat_json, status)
+                                    VALUES(?,?,?,?,?,?,?,?,?,'OPEN')""",
+                                 (c["sig_id"], venue, sym, c["side"], c["setup"], last_closed, c["live_p"], c["raw_prob"],
+                                  json.dumps(f)))
+            if f"{venue}|{c['setup']}|{c['side']}" in TUNER["block"]:
+                continue
+            if cal_p < MIN_RAW_PROB or ev < MIN_NET_EV:
+                continue
+            c["tier"] = "A" if (ev >= 0.020 and c["holistic"]["n_support"] >= 3) else "B"
+            passed.append(c)
+    vs["passed"] = len(passed)
+    passed.sort(key=lambda x: (-x["ev"], -x["cal_prob"]))
+    with db() as conn:
+        n_open = conn.execute("SELECT COUNT(*) FROM signals WHERE status='OPEN' AND venue=?", (venue,)).fetchone()[0]
+    picked = []
+    for c in passed:
+        if len(picked) >= RT_MAX_PER_CYCLE or n_open + len(picked) >= RT_MAX_OPEN:
+            break
+        with db() as conn:
+            if conn.execute("SELECT 1 FROM signals WHERE sig_id=?", (c["sig_id"],)).fetchone():
+                continue
+        peers = [p["symbol"] for p in picked] + open_symbols(venue)
+        if any(p != c["symbol"] and ret_corr(venue, c["symbol"], p) >= CORR_MAX for p in peers):
+            continue
+        lp = c["live_p"]
+        c.update({"entry_price": lp, "max_entry_price": lp * (1 + MAX_CHASE_PCT), "min_entry_price": lp * (1 - MAX_DROP_PCT),
+                  "tp1_price": lp * (1 + tp1_of(venue)), "tp_price": lp * (1 + tp_of(venue)), "sl_price": lp * (1 - sl_of(venue)),
+                  "valid_until": (datetime.now(KST) + timedelta(minutes=SIGNAL_VALID_MINS)).strftime("%H:%M"),
+                  "kelly": kelly_weight(venue, c["setup"], c["cal_prob"])})
+        with db() as conn:
+            conn.execute("""INSERT OR IGNORE INTO signals
+                            (sig_id, venue, symbol, side, setup, entry_ts, entry_price, max_entry_price, min_entry_price,
+                             valid_until, tp1_price, tp_price, sl_price, raw_prob, cal_prob, ev, tier, detail, feat_json, status)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'OPEN')""",
+                         (c["sig_id"], venue, c["symbol"], c["side"], c["setup"], c["entry_ts"], c["entry_price"],
+                          c["max_entry_price"], c["min_entry_price"], c["valid_until"], c["tp1_price"], c["tp_price"],
+                          c["sl_price"], c["raw_prob"], c["cal_prob"], c["ev"], c["tier"],
+                          " | ".join(c["holistic"]["pros"][:3]), json.dumps(c["feat"])))
+        send_telegram(build_signal_message(c))
+        set_last_ctx(venue, c["symbol"], c["entry_price"], c["setup"], c["sig_id"])
+        picked.append(c)
+        RT_STATS["sent"] += 1
+    vs["sent"] = len(picked)
+    vs["secs"] = round(time.time() - t0)
+
+
+def rt_loop():
+    time.sleep(45)
+    while True:
+        t0 = time.time()
+        if RT_ENABLE and STATE["scan_count"] >= 1:
+            now_kst = datetime.now(KST)
+            for v in VENUES:
+                try:
+                    rt_scan_venue(v, now_kst)
+                except Exception as e:
+                    RT_STATS["err"] += 1
+                    note_error(f"실시간 {v}", e)
+                    logger.exception("rt scan error")
+            RT_STATS["loops"] += 1
+            RT_STATS["last"] = datetime.now(KST).strftime("%H:%M:%S")
+        time.sleep(max(5, RT_EVERY - (time.time() - t0)))
+
+
+def build_rt_reply() -> str:
+    lines = [f"⚡ <b>실시간 진입 현황</b> ({'켜짐' if RT_ENABLE else '꺼짐'}) · 마지막 {RT_STATS['last'] or '-'} · 누적 발송 {RT_STATS['sent']} · 오류 {RT_STATS['err']}"]
+    if not RT_STATS["venues"]:
+        lines.append("• 아직 확인 전이에요. (첫 스캔 뒤 1분 간격으로 시작, 장이 닫힌 시장은 건너뜀)")
+    for v, r in RT_STATS["venues"].items():
+        lines.append(f"{VENUE_META[v][0]} <b>{VENUE_META[v][1]}</b> {r['time']} · 종목 {r['symbols']} → 후보 {r['cands']} → 1분 확인 통과 {r['confirmed']} → 기준 통과 {r['passed']} → 발송 {r['sent']} ({r['secs']}초)")
+    lines.append("\n후보 = 진행 중 봉까지 넣은 전략 조건 · 1분 확인 = 바닥/돌파가 지금 보이는가 · 기준 통과 = 기대값·보류·쿨다운")
+    return "\n".join(lines)
+
+# ============================================================
+# 15. V2.0 급등 단타 엔진 (1시간봉 스윙은 기본 꺼짐 — 급등만 정밀하게)
+#   흐름: 종목 풀(순위 API + 업비트 전체 시세) → 1분봉 지표 → 급등 조건 → 방어 장치 → 알림(시장가 진입) → 자동 따라가기(매도 알림)
+#   급등 조건(모두 충족): 최근 3분 거래량이 평소(직전 30분 중앙값)의 N배 · 3분 상승폭 · 직전 고점 돌파 · 상승봉 우세·종가 위치
+#                         · 분당 거래대금 하한 · 너무 오른 뒤(추격)·긴 윗꼬리·상한가 근처 제외
+#   방어: 연속 손절 → 휴식 / 하루 손실 한도 / 시장 급락 시 신규 중단 / 종목 쿨다운 / 동시 보유·시간당 발송 상한
+#         차단된 신호는 '가상 추적'해서 차단이 도움이 됐는지 /급등 에서 비교
+#   청산: 손절(변동성 기반) → +1R 도달 시 이익 잠금(매도선 본전 위로) → 고점 추적 → 불발·탄력 없음·윗꼬리 폭발·시간·장 마감 정리
+#   대기 목록: 곧 급등할 수 있는 종목(돌파 직전·수축 후 거래량 증가·BTC 선행)을 30분간 보관, 실제 적중률을 집계
+#   자동 튜닝: 실제 성적이 나쁘면 거래량 기준을 올리고 좋으면 소폭 내림 (표본 12건 이상)
+# ============================================================
+SURGE_BASE_N = 30
+SURGE_ENABLE = os.getenv("SURGE_ENABLE", "1") == "1"
+SURGE_EVERY = int(os.getenv("SURGE_EVERY", "20"))
+SURGE_BUDGET = float(os.getenv("SURGE_BUDGET", "40"))              # 한 번 훑는 데 쓸 수 있는 최대 시간(초)
+SURGE_MIN_BARS = int(os.getenv("SURGE_MIN_BARS", "12"))
+SURGE_MAX_PER_CYCLE = int(os.getenv("SURGE_MAX_PER_CYCLE", "1"))
+SURGE_MAX_OPEN = int(os.getenv("SURGE_MAX_OPEN", "3"))
+SURGE_HOUR_CAP = int(os.getenv("SURGE_HOUR_CAP", "8"))
+SURGE_COOLDOWN_MIN = int(os.getenv("SURGE_COOLDOWN_MIN", "30"))
+SURGE_MAX_HOLD_MIN = int(os.getenv("SURGE_MAX_HOLD_MIN", "45"))
+SURGE_FAILFAST_MIN = float(os.getenv("SURGE_FAILFAST_MIN", "3"))
+SURGE_NOPROG_MIN = float(os.getenv("SURGE_NOPROG_MIN", "10"))
+SURGE_LOSS_STREAK = int(os.getenv("SURGE_LOSS_STREAK", "3"))
+SURGE_PAUSE_MIN = int(os.getenv("SURGE_PAUSE_MIN", "30"))
+SURGE_DAY_LOSS = float(os.getenv("SURGE_DAY_LOSS", "0.06"))
+SURGE_REGIME_Z = float(os.getenv("SURGE_REGIME_Z", "-2.0"))
+SURGE_LOCK_R = float(os.getenv("SURGE_LOCK_R", "1.0"))
+SURGE_STOP_K = float(os.getenv("SURGE_STOP_K", "5.0"))             # 손절폭 = 최근 1분 평균 변동폭 × K (아래 상·하한 안에서)
+SURGE_VIRTUAL_MAX = int(os.getenv("SURGE_VIRTUAL_MAX", "6"))
+SURGE_WL_ENABLE = os.getenv("SURGE_WL_ENABLE", "1") == "1"
+SURGE_WL_ALERT = os.getenv("SURGE_WL_ALERT", "1") == "1"
+SURGE_WL_TTL = int(os.getenv("SURGE_WL_TTL", "30"))                # 대기 목록 보관(분)
+SURGE_WL_MAX = int(os.getenv("SURGE_WL_MAX", "8"))
+SURGE_WL_VOLK = float(os.getenv("SURGE_WL_VOLK", "2.0"))
+SURGE_TUNE_MIN_N = int(os.getenv("SURGE_TUNE_MIN_N", "12"))
+SURGE_KR_START = int(os.getenv("SURGE_KR_START", "912"))           # 장 시작 후 기준선(분봉 12개)이 쌓인 뒤부터
+SURGE_KR_END = int(os.getenv("SURGE_KR_END", "1510"))
+SURGE_US_START = int(os.getenv("SURGE_US_START", "942"))
+SURGE_US_END = int(os.getenv("SURGE_US_END", "1545"))
+SURGE_LIMITUP = float(os.getenv("SURGE_LIMITUP", "0.27"))          # 국내 당일 +27% 이상은 상한가 근처로 보고 신규 진입 안 함
+
+
+def _sv(name, up, kr, us):
+    return {"upbit": float(os.getenv(f"{name}_UPBIT", up)), "kr_stock": float(os.getenv(f"{name}_KR", kr)),
+            "us_stock": float(os.getenv(f"{name}_US", us))}
+
+
+SG_VOLK = _sv("SURGE_VOLK", 3.5, 4.0, 4.0)           # 최근 3분 거래량 ÷ 평소
+SG_MIN3 = _sv("SURGE_MIN3", 0.007, 0.009, 0.009)     # 3분 최소 상승폭
+SG_MAX3 = _sv("SURGE_MAX3", 0.05, 0.08, 0.08)        # 3분에 이미 이만큼 올랐으면 늦음
+SG_MAX10 = _sv("SURGE_MAX10", 0.08, 0.12, 0.12)      # 10분 기준 추격 한도
+SG_TURN = _sv("SURGE_TURN", 3e7, 5e7, 1.5e5)         # 분당 거래대금 하한 (원 / 원 / 달러)
+SG_PRICE = _sv("SURGE_PRICE", 300, 2000, 2.0)        # 호가 단위 부담이 큰 저가 종목 제외
+SG_STOP_LO = _sv("SURGE_STOP_LO", 0.010, 0.012, 0.012)
+SG_STOP_HI = _sv("SURGE_STOP_HI", 0.025, 0.030, 0.030)
+SG_FEE = _sv("SURGE_FEE", 0.0030, 0.0040, 0.0030)    # 수수료·세금·슬리피지 합 (왕복)
+SG_N = {k: int(x) for k, x in _sv("SURGE_N", 70, 60, 60).items()}   # 한 번에 훑는 종목 수
+SG_REGIME_MIN = _sv("SURGE_REGIME_MIN", 0.006, 0.003, 0.003)   # 시장 급락 판정에 필요한 최소 하락폭(30분)
+SG_MOVER_MIN3 = float(os.getenv("SURGE_MOVER_MIN3", "0.006"))   # 업비트: 전체 시세 스냅샷으로 잡는 '움직이는 종목' 기준
+SG_UP_QV_MIN = float(os.getenv("SURGE_UP_QV_MIN", "1e9"))        # 업비트 24시간 거래대금 하한(10억)
+
+SG = {"v": {v: {} for v in SUPPORTED_VENUES}, "last": None, "err": 0, "sent": 0, "uni": {}, "snap": {}, "bench": {},
+      "ep_off": {}, "ep_fail": defaultdict(int), "adj": {v: 0.0 for v in SUPPORTED_VENUES}, "wl_pending": defaultdict(list),
+      "wl_sent": defaultdict(float), "tune_log": deque(maxlen=10), "kr_fb": (0.0, [])}
+SG_REJ_ORDER = ["데이터 부족", "가격대", "거래대금", "거래량", "상승폭", "고점돌파", "매수우위", "이미 급등", "윗꼬리", "상한가 근처"]
+
+
+def init_surge_db():
+    with db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS surge_wl(
+            venue TEXT, symbol TEXT, ts REAL, kind TEXT, price REAL, note TEXT, fired INTEGER DEFAULT 0, fire_ts REAL, fire_px REAL,
+            PRIMARY KEY(venue, symbol, ts))""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_surge_wl ON surge_wl(venue, fired, ts)")
+    for v in SUPPORTED_VENUES:
+        try:
+            SG["adj"][v] = float(state_get(f"surge_adj_{v}", "0") or 0)
+        except Exception:
+            SG["adj"][v] = 0.0
+
+
+def _f(x, d=0.0):
+    try:
+        return float(str(x).replace(",", ""))
+    except Exception:
+        return d
+
+
+def volk_thr(venue: str) -> float:
+    return max(2.0, SG_VOLK[venue] + SG["adj"].get(venue, 0.0))
+
+
+def _fmt_money(venue: str, x: float) -> str:
+    if venue == "us_stock":
+        return f"${x/1e6:.1f}M" if x >= 1e6 else f"${x/1e3:.0f}K"
+    return f"{x/1e8:.1f}억원" if x >= 1e8 else (f"{x/1e4:.0f}만원" if x >= 1e4 else f"{x:.0f}원")
+
+
+def _ep_off(name: str) -> bool:
+    return time.time() < SG["ep_off"].get(name, 0.0)
+
+
+def _ep_fail(name: str, ok: bool):
+    """같은 순위 API가 3번 연속 실패하면 30분 쉼 (미검증 API가 계속 오류 알림을 만들지 않게)"""
+    if ok:
+        SG["ep_fail"][name] = 0
+        return
+    SG["ep_fail"][name] += 1
+    if SG["ep_fail"][name] >= 3:
+        SG["ep_off"][name] = time.time() + 1800
+        SG["ep_fail"][name] = 0
+        note_error("급등 순위", f"{name} 3회 연속 실패 → 30분 쉬고 거래대금 순위로 대체")
+
+
+# ---------- 종목 풀 ----------
+def _kr_rank(ad, blng: str, mkt: str) -> list:
+    js = ad._get("/uapi/domestic-stock/v1/quotations/volume-rank", "FHPST01710000", {
+        "FID_COND_MRKT_DIV_CODE": "J", "FID_COND_SCR_DIV_CODE": "20171", "FID_INPUT_ISCD": mkt, "FID_DIV_CLS_CODE": "1",
+        "FID_BLNG_CLS_CODE": blng, "FID_TRGT_CLS_CODE": "111111111", "FID_TRGT_EXLS_CLS_CODE": "1110011101",
+        "FID_INPUT_PRICE_1": "", "FID_INPUT_PRICE_2": "", "FID_VOL_CNT": "", "FID_INPUT_DATE_1": ""})
+    out = []
+    for it in (js or {}).get("output") or []:
+        code = (it.get("mksc_shrn_iscd") or it.get("stck_shrn_iscd") or "").strip()
+        name = (it.get("hts_kor_isnm") or "").strip()
+        if len(code) == 6 and code.isalnum() and not is_kr_etf(name):
+            if name:
+                SYMBOL_NAMES[("kr_stock", code)] = name
+            out.append((code, _f(it.get("prdy_ctrt")) / 100.0))
+    return out
+
+
+def _kr_fluct(ad) -> list:
+    js = ad._get("/uapi/domestic-stock/v1/ranking/fluctuation", "FHPST01700000", {
+        "fid_cond_mrkt_div_code": "J", "fid_cond_scr_div_code": "20170", "fid_input_iscd": "0000", "fid_rank_sort_cls_code": "0",
+        "fid_input_cnt_1": "0", "fid_prc_cls_code": "0", "fid_input_price_1": "", "fid_input_price_2": "", "fid_vol_cnt": "",
+        "fid_trgt_cls_code": "0", "fid_trgt_exls_cls_code": "0", "fid_div_cls_code": "0", "fid_rsfl_rate1": "", "fid_rsfl_rate2": ""})
+    out = []
+    for it in (js or {}).get("output") or []:
+        code = (it.get("stck_shrn_iscd") or it.get("mksc_shrn_iscd") or "").strip()
+        name = (it.get("hts_kor_isnm") or "").strip()
+        if len(code) == 6 and code.isalnum() and not is_kr_etf(name):
+            if name:
+                SYMBOL_NAMES[("kr_stock", code)] = name
+            out.append((code, _f(it.get("prdy_ctrt")) / 100.0))
+    return out
+
+
+def surge_universe_kr() -> list:
+    ad = ADAPTERS["kr_stock"]
+    found, srcs = {}, []
+    for blng, label in (("3", "거래대금"), ("1", "거래증가율")):
+        key = f"kr_rank{blng}"
+        if _ep_off(key):
+            continue
+        got = 0
+        for mkt in ("0001", "1001"):
+            for code, chg in _kr_rank(ad, blng, mkt):
+                if code != KR_BENCHMARK:
+                    found.setdefault(code, chg)
+                    got += 1
+        _ep_fail(key, got > 0)
+        if got:
+            srcs.append(f"{label}순위")
+    if not _ep_off("kr_fluct"):
+        rows = _kr_fluct(ad)
+        _ep_fail("kr_fluct", bool(rows))
+        for code, chg in rows:
+            found.setdefault(code, chg)
+        if rows:
+            srcs.append("등락률순위")
+    if len(found) < 10:                                   # 순위 API 전부 실패 → 거래대금 상위 기본 목록
+        ts, fb = SG["kr_fb"]
+        if time.time() - ts > 600 or not fb:
+            try:
+                fb = [s for s in ad.get_symbols() if s != KR_BENCHMARK]
+            except Exception:
+                fb = [c for c, _ in KR_FALLBACK_TOP50]
+            SG["kr_fb"] = (time.time(), fb)
+        for c in fb:
+            found.setdefault(c, None)
+        srcs = ["기본 목록(순위 조회 실패)"]
+    SG["v"]["kr_stock"]["uni_src"] = " + ".join(srcs)
+    ranked = sorted(found.items(), key=lambda kv: -(kv[1] if kv[1] is not None else 0.0))   # 오른 종목 먼저
+    return ranked[:SG_N["kr_stock"] + 20]
+
+
+def _us_rank(ad, path: str, tr: str, params: dict) -> list:
+    js = ad._get(path, tr, params)
+    out = []
+    for it in (js or {}).get("output2") or []:
+        sym = (it.get("symb") or "").strip().upper()
+        name = it.get("ename") or it.get("name") or ""
+        if sym and sym.isalpha() and len(sym) <= 5 and not is_us_etf(sym, name):
+            out.append((sym, _f(it.get("rate")) / 100.0 if it.get("rate") not in (None, "") else None))
+    return out
+
+
+def surge_universe_us() -> list:
+    ad = ADAPTERS["us_stock"]
+    found, srcs = {}, []
+    for excd in ("NAS", "NYS"):
+        if not _ep_off("us_updown"):
+            rows = _us_rank(ad, "/uapi/overseas-stock/v1/ranking/updown-rate", "HHDFS76290000",
+                            {"KEYB": "", "AUTH": "", "EXCD": excd, "GUBN": "1", "NDAY": "0", "VOL_RANG": "0"})
+            _ep_fail("us_updown", bool(rows))
+            for s, chg in rows:
+                US_EXCD_CACHE[s] = excd
+                found.setdefault(s, chg)
+            if rows and "상승률순위" not in srcs:
+                srcs.append("상승률순위")
+        if not _ep_off("us_vsurge"):
+            rows = _us_rank(ad, "/uapi/overseas-stock/v1/ranking/volume-surge", "HHDFS76270000",
+                            {"KEYB": "", "AUTH": "", "EXCD": excd, "MIXN": "0", "VOL_RANG": "0"})
+            _ep_fail("us_vsurge", bool(rows))
+            for s, chg in rows:
+                US_EXCD_CACHE[s] = excd
+                found.setdefault(s, chg)
+            if rows and "거래량급증순위" not in srcs:
+                srcs.append("거래량급증순위")
+    ts, base = SG.get("us_fb", (0.0, []))
+    if time.time() - ts > 600 or not base:                # 거래대금 상위(기존 순위 API)는 10분마다
+        try:
+            base = [s for s in ad.get_symbols() if s != US_BENCHMARK]
+        except Exception:
+            base = [s for s, _ in US_FALLBACK_TOP50]
+        SG["us_fb"] = (time.time(), base)
+    for s in base:
+        found.setdefault(s, None)
+    srcs.append("거래대금순위")
+    SG["v"]["us_stock"]["uni_src"] = " + ".join(srcs)
+    ranked = sorted(found.items(), key=lambda kv: -(kv[1] if kv[1] is not None else 0.0))
+    return ranked[:SG_N["us_stock"] + 20]
+
+
+def surge_universe_upbit() -> list:
+    ad = ADAPTERS["upbit"]
+    if not ad.ex:
+        return []
+    tickers = ad.ex.fetch_tickers()
+    now = time.time()
+    rows = []
+    for s, t in tickers.items():
+        if not s.endswith("/KRW") or s in STABLES:
+            continue
+        last, qv = _f(t.get("last")), _f(t.get("quoteVolume"))
+        if last <= 0:
+            continue
+        pct = t.get("percentage")
+        rows.append((s, last, qv, (_f(pct) / 100.0 if pct is not None else None)))
+    movers = []
+    for s, last, qv, pct in rows:                          # 1~4분 전 가격과 비교해 '지금 움직이는' 종목 포착
+        dq = SG["snap"].setdefault(s, deque(maxlen=30))
+        dq.append((now, last))
+        ref = None
+        for ts, px in dq:
+            if 60 <= now - ts <= 240:
+                ref = px
+                break
+        if ref and last / ref - 1 >= SG_MOVER_MIN3 and qv >= SG_UP_QV_MIN:
+            movers.append((s, last / ref - 1))
+    top = sorted(rows, key=lambda r: -r[2])[:SG_N["upbit"]]
+    out = {s: pct for s, _, _, pct in top}
+    pct_of = {s: pct for s, _, _, pct in rows}
+    for s, mv in sorted(movers, key=lambda x: -x[1])[:25]:
+        out.setdefault(s, pct_of.get(s))
+    SG["v"]["upbit"]["uni_src"] = f"거래대금 상위 {len(top)} + 움직이는 종목 {len(out) - len(top)}"
+    return list(out.items())
+
+
+def surge_universe(venue: str) -> list:
+    ttl = 15 if venue == "upbit" else 45
+    c = SG["uni"].get(venue)
+    if c and time.time() - c[0] < ttl:
+        return c[1]
+    try:
+        if venue == "upbit":
+            res = surge_universe_upbit()
+        elif venue == "kr_stock":
+            res = surge_universe_kr()
+        else:
+            res = surge_universe_us()
+    except Exception as e:
+        note_error(f"급등 종목풀 {venue}", e)
+        res = c[1] if c else []
+    SG["uni"][venue] = (time.time(), res)
+    return res
+
+
+# ---------- 지표 ----------
+def surge_metrics(bars: list, venue: str):
+    """1분봉 [(ts,o,h,l,c,v)] 오래된 순 → 급등 지표. 마지막 봉은 진행 중일 수 있음"""
+    n = len(bars)
+    if n < SURGE_MIN_BARS:
+        return None
+    o = [b[1] for b in bars]
+    h = [b[2] for b in bars]
+    lo = [b[3] for b in bars]
+    c = [b[4] for b in bars]
+    v = [b[5] for b in bars]
+    p = c[-1]
+    base_list = v[-(SURGE_BASE_N + 3):-3]
+    if len(base_list) < 8:
+        return None
+    med, mean = float(np.median(base_list)), float(np.mean(base_list))
+    base = max(med, 0.5 * mean, 1e-9)                     # 거래가 듬성듬성한 종목에서 중앙값이 0이 되는 왜곡 방지
+    v3 = sum(v[-3:]) / 3.0
+    hi_prev = max(h[-21:-3]) if n >= 8 else max(h[:-3])
+    hi3, lo3 = max(h[-3:]), min(lo[-3:])
+    pos = (p - lo3) / (hi3 - lo3) if hi3 > lo3 else 0.5
+    ups = sum(1 for i in (-3, -2, -1) if c[i] > o[i])
+    rng = h[-1] - lo[-1]
+    uw = (h[-1] - max(o[-1], c[-1])) / rng if rng > 0 else 0.0
+    k = min(20, n)
+    atr = float(np.mean([(h[-i] - lo[-i]) / c[-i] for i in range(1, k + 1)]))
+    rng_recent = float(np.mean([(h[-i] - lo[-i]) / c[-i] for i in range(1, 9)]))
+    prior = [(h[-i] - lo[-i]) / c[-i] for i in range(9, min(39, n) + 1)]
+    sq = rng_recent / (float(np.mean(prior)) or 1e-9) if len(prior) >= 8 else 1.0
+    vtr = (sum(v[-5:]) / 5.0) / max(sum(v[-15:-5]) / max(len(v[-15:-5]), 1), 1e-9) if n >= 15 else 1.0
+    return {"p": p, "volk": v3 / base, "ret3": p / c[-4] - 1, "ret5": p / c[-6] - 1 if n >= 6 else 0.0,
+            "ret10": p / c[-11] - 1 if n >= 11 else p / c[0] - 1, "hi_prev": hi_prev, "breakout": p >= hi_prev * 0.9995,
+            "near_hi": hi_prev / p - 1, "pos": pos, "ups": ups, "uw": uw, "rng1": rng / p if p else 0.0, "atr": atr,
+            "turn1": p * v3, "sq": sq, "vtr": vtr, "ts": bars[-1][0]}
+
+
+def surge_check(venue: str, m: dict, day_chg=None):
+    """→ (통과, 탈락 사유 목록(앞쪽이 가장 중요), 점수)"""
+    vt = volk_thr(venue)
+    fails = []
+    if m["p"] < SG_PRICE[venue]:
+        fails.append("가격대")
+    if m["turn1"] < SG_TURN[venue]:
+        fails.append("거래대금")
+    if m["volk"] < vt:
+        fails.append("거래량")
+    if m["ret3"] < SG_MIN3[venue]:
+        fails.append("상승폭")
+    if not m["breakout"]:
+        fails.append("고점돌파")
+    if m["ups"] < 2 or m["pos"] < 0.6:
+        fails.append("매수우위")
+    if m["ret3"] > SG_MAX3[venue] or m["ret10"] > SG_MAX10[venue]:
+        fails.append("이미 급등")
+    if m["uw"] > 0.55 and m["rng1"] >= 0.004:
+        fails.append("윗꼬리")
+    if venue == "kr_stock" and day_chg is not None and day_chg >= SURGE_LIMITUP:
+        fails.append("상한가 근처")
+    score = min(m["volk"], 20.0) / vt + m["ret3"] / SG_MIN3[venue] + 0.5 * m["pos"] + 0.3 * m["ups"]
+    return (not fails), fails, score
+
+
+def surge_stop_pct(venue: str, m: dict) -> float:
+    return min(SG_STOP_HI[venue], max(SG_STOP_LO[venue], SURGE_STOP_K * m["atr"]))
+
+
+# ---------- 시장 흐름·방어 ----------
+def _surge_bench(venue: str) -> dict:
+    c = SG["bench"].get(venue)
+    if c and time.time() - c[0] < 60:
+        return c[1]
+    res = {"ok": False, "z": 0.0, "ret30": 0.0, "r5": 0.0}
+    try:
+        bars = [b for b in _fetch_minutes(venue, BENCH[venue], 45) if b[4] > 0]
+        if len(bars) >= 20:
+            cl = [b[4] for b in bars]
+            s = float(np.std(np.diff(np.log(cl)))) or 1e-6
+            n = min(30, len(cl) - 1)
+            ret = cl[-1] / cl[-1 - n] - 1
+            res = {"ok": True, "z": ret / (s * math.sqrt(n)), "ret30": ret, "r5": cl[-1] / cl[-6] - 1}
+    except Exception as e:
+        note_error(f"급등 시장흐름 {venue}", e)
+    SG["bench"][venue] = (time.time(), res)
+    return res
+
+
+def _day_start_ts() -> float:
+    return datetime.now(KST).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def surge_pause_reason(venue: str, bench: dict):
+    now = time.time()
+    with db() as c:
+        last = c.execute("""SELECT exit_ret, closed_ts FROM watch WHERE kind='surge' AND source='surge' AND venue=? AND closed=1
+                            AND exit_ret IS NOT NULL ORDER BY closed_ts DESC LIMIT ?""", (venue, SURGE_LOSS_STREAK)).fetchall()
+        day = c.execute("""SELECT COALESCE(SUM(exit_ret),0) FROM watch WHERE kind='surge' AND source='surge' AND venue=? AND closed=1
+                           AND exit_ret IS NOT NULL AND closed_ts>=?""", (venue, _day_start_ts())).fetchone()[0]
+    if len(last) >= SURGE_LOSS_STREAK and all(r[0] < 0 for r in last) and now - last[0][1] < SURGE_PAUSE_MIN * 60:
+        left = int((SURGE_PAUSE_MIN * 60 - (now - last[0][1])) // 60) + 1
+        return f"연속 손절 {SURGE_LOSS_STREAK}회 → {left}분 더 쉬는 중"
+    if day <= -SURGE_DAY_LOSS:
+        return f"오늘 손실 {day*100:.1f}%p (한도 -{SURGE_DAY_LOSS*100:.0f}%p) → 내일까지 쉼"
+    if bench.get("ok") and bench["z"] <= SURGE_REGIME_Z and bench["ret30"] <= -SG_REGIME_MIN[venue]:
+        return f"시장 급락 중 (기준 종목 30분 {bench['ret30']*100:+.1f}%) → 신규 진입 중단"
+    return None
+
+
+def _surge_block(venue: str, sym: str):
+    """→ (사유, 가상 추적 대상 여부) / 막을 이유 없으면 (None, False)"""
+    now = time.time()
+    with db() as c:
+        dup = c.execute("SELECT 1 FROM watch WHERE kind='surge' AND source='surge' AND venue=? AND symbol=? AND (closed=0 OR start_ts>=?) LIMIT 1",
+                        (venue, sym, now - SURGE_COOLDOWN_MIN * 60)).fetchone()
+        if dup:
+            return "쿨다운(같은 종목 최근 알림)", False
+        n_open = c.execute("SELECT COUNT(*) FROM watch WHERE kind='surge' AND source='surge' AND venue=? AND closed=0", (venue,)).fetchone()[0]
+        n_hour = c.execute("SELECT COUNT(*) FROM watch WHERE kind='surge' AND source='surge' AND venue=? AND start_ts>=?", (venue, now - 3600)).fetchone()[0]
+    if n_open >= SURGE_MAX_OPEN:
+        return f"동시 보유 상한 {SURGE_MAX_OPEN}", True
+    if n_hour >= SURGE_HOUR_CAP:
+        return f"시간당 발송 상한 {SURGE_HOUR_CAP}", True
+    return None, False
+
+
+# ---------- 청산 ----------
+def _stock_day_end(venue: str, now_ts: float) -> bool:
+    if venue == "kr_stock":
+        d = datetime.fromtimestamp(now_ts, KST)
+        return d.hour * 100 + d.minute >= 1515
+    if venue == "us_stock":
+        d = datetime.fromtimestamp(now_ts, NYT)
+        return d.hour * 100 + d.minute >= 1550
+    return False
+
+
+def surge_exit(w: dict, r: dict, now: float) -> tuple:
+    """급등 단타 청산 판단 → (행동, 이유). 행동: sell_all / hold_up / none"""
+    v = w["venue"]
+    e, p, peak = w["entry_price"], r["p"], w["peak"]
+    stop = w.get("stop_pct") or SG_STOP_LO[v] * 1.3
+    fee = SG_FEE[v]
+    ret, pk = p / e - 1, peak / e - 1
+    mins = (now - w["start_ts"]) / 60.0
+    bars = r.get("bars") or []
+    cl = [b[4] for b in bars]
+    down2 = len(cl) >= 3 and cl[-1] < cl[-2] < cl[-3]
+    if ret <= -stop:
+        return "sell_all", f"손절선 -{stop*100:.1f}% 이탈"
+    lock_on = pk >= stop * SURGE_LOCK_R
+    floor = None
+    if lock_on:
+        mult = 0.45 if pk >= 3 * stop else (0.55 if pk >= 2 * stop else 0.7)
+        trail = stop * mult
+        be = e * (1 + fee)
+        floor = max(be, peak * (1 - trail))
+        if p <= floor:
+            if floor <= be * 1.0005:
+                return "sell_all", "이익 잠금선(본전) 이탈 → 정리"
+            return "sell_all", f"고점 +{pk*100:.1f}%에서 -{trail*100:.1f}% 밀림 → 이익 확정"
+    if len(bars) >= 6 and ret >= 0.8 * stop:               # 거래량 폭발 + 긴 윗꼬리 = 고점 신호
+        o_, h_, l_, c_, v_ = bars[-1][1], bars[-1][2], bars[-1][3], bars[-1][4], bars[-1][5]
+        rg = h_ - l_
+        prior_v = sorted(b[5] for b in bars[-21:-1])
+        med_v = prior_v[len(prior_v) // 2] if prior_v else 0
+        if rg > 0 and (h_ - max(o_, c_)) / rg >= 0.5 and med_v > 0 and v_ >= 3 * med_v and c_ < h_ * 0.995:
+            return "sell_all", "거래량 폭발 + 긴 윗꼬리 → 고점 신호, 정리"
+    if ret > 0 and pk >= 0.5 * stop and down2 and r["vsurge"] < 1.0 and ret < pk * 0.6:
+        return "sell_all", "상승 힘 빠짐 (2분 연속 하락 + 거래량 식음) → 정리"
+    if mins >= SURGE_FAILFAST_MIN and ret <= -0.45 * stop and down2:
+        return "sell_all", f"불발 (진입 후 {mins:.0f}분, {ret*100:+.1f}%에 하락 이어짐) → 손절선 전에 정리"
+    if mins >= SURGE_NOPROG_MIN and pk < 0.3 * stop:
+        return "sell_all", f"탄력 없음 ({mins:.0f}분 동안 최고 {pk*100:+.1f}%) → 정리"
+    if mins >= SURGE_MAX_HOLD_MIN:
+        return "sell_all", f"최대 보유 {SURGE_MAX_HOLD_MIN}분 → 정리"
+    if v != "upbit" and _stock_day_end(v, now):
+        return "sell_all", "장 마감 전 정리 (당일 청산 원칙)"
+    if lock_on:
+        return "hold_up", f"이익 잠금 — 지금 {ret*100:+.1f}% (고점 {pk*100:+.1f}%) · 매도선 {fmt_price(v, floor)} (이 아래로 내려오면 매도 알림, 더 오르면 매도선도 같이 올라가요)"
+    return "none", ""
+
+
+def _surge_watch_msg(w: dict, act: str, why: str, r: dict) -> str:
+    v = w["venue"]
+    icon = VENUE_META.get(v, ("", v))[0]
+    ret = r["p"] / w["entry_price"] - 1
+    pk = w["peak"] / w["entry_price"] - 1
+    sym = html.escape(fmt_symbol(v, w["symbol"]))
+    if act == "hold_up":
+        return f"🟢 <b>이익 잠금</b> {icon} <b>{sym}</b>\n• {html.escape(why)}"
+    if why.startswith("손절"):
+        head = "🛑 <b>손절 매도</b>"
+    elif ret > SG_FEE[v]:
+        head = "💰 <b>매도 (이익)</b>"
+    else:
+        head = "🔴 <b>매도</b>"
+    return (f"{head} {icon} <b>{sym}</b>\n"
+            f"• 지금 {fmt_price(v, r['p'])} ({ret*100:+.1f}%) · 매수 {fmt_price(v, w['entry_price'])} · 고점 {pk*100:+.1f}%\n"
+            f"• 이유: {html.escape(why)}")
+
+
+# ---------- 알림 ----------
+def build_surge_message(venue: str, sym: str, m: dict, stop: float, wl, day_chg) -> str:
+    icon, vname = VENUE_META[venue]
+    p = m["p"]
+    sig = []
+    sig.append(f"거래량 평소의 <b>{m['volk']:.1f}배</b>")
+    sig.append("직전 고점 돌파")
+    sig.append(f"상승봉 {m['ups']}/3")
+    sig.append(f"분당 거래대금 {_fmt_money(venue, m['turn1'])}")
+    day = f" (오늘 {day_chg*100:+.1f}%)" if day_chg is not None else ""
+    lines = [f"🚀 <b>급등 포착 · 지금 시장가</b> (자동으로 따라가며 매도 알림)",
+             f"{icon} {vname} · <b>{html.escape(fmt_symbol(venue, sym))}</b>",
+             f"• 현재가 <b>{fmt_price(venue, p)}</b> · 3분 {m['ret3']*100:+.1f}% · 10분 {m['ret10']*100:+.1f}%{day}",
+             "• " + " · ".join(sig),
+             f"• 손절 <b>{fmt_price(venue, p*(1-stop))}</b> (-{stop*100:.1f}%) · +{stop*SURGE_LOCK_R*100:.1f}% 넘으면 매도선을 본전 위로 올리며 고점 추적",
+             f"• 알림가 {fmt_price(venue, p*(1+0.4*stop))} (+{0.4*stop*100:.1f}%) 넘게 이미 올랐으면 건너뛰세요 (추격 금지)",
+             f"• 최대 {SURGE_MAX_HOLD_MIN}분" + (" · 장 마감 전 정리" if venue != "upbit" else "") + " · 20초마다 확인해 매도 시점 알림"]
+    if wl:
+        lines.append(f"• 👀 대기 목록에 있던 종목 ({wl[0]}분 전 '{wl[1]}')")
+    lines.append(f"• 체결가가 다르면 '샀다 가격' 으로 보내 주세요 (매수가 보정)")
+    return "\n".join(lines)
+
+
+def _wl_mark_fire(venue: str, sym: str, price: float):
+    now = time.time()
+    with db() as c:
+        row = c.execute("SELECT ts, kind FROM surge_wl WHERE venue=? AND symbol=? AND fired=0 AND ts>=? ORDER BY ts DESC LIMIT 1",
+                        (venue, sym, now - SURGE_WL_TTL * 60)).fetchone()
+        if not row:
+            return None
+        c.execute("UPDATE surge_wl SET fired=1, fire_ts=?, fire_px=? WHERE venue=? AND symbol=? AND ts=?", (now, price, venue, sym, row[0]))
+    return int((now - row[0]) // 60), row[1]
+
+
+def surge_alert(venue: str, sym: str, m: dict, day_chg):
+    p = m["p"]
+    stop = surge_stop_pct(venue, m)
+    wl = _wl_mark_fire(venue, sym, p)
+    wid = f"surge|{venue}|{sym}|{int(time.time())}"
+    watch_add(venue, sym, p, "SURGE", source="surge", wid=wid, kind="surge", stop_pct=stop)
+    set_last_ctx(venue, sym, p, "SURGE", wid)
+    send_telegram(build_surge_message(venue, sym, m, stop, wl, day_chg))
+    SG["sent"] += 1
+
+
+def surge_virtual(venue: str, sym: str, m: dict):
+    """차단된 신호를 가상으로 따라가 '차단이 도움이 됐는지' 비교 (알림 없음)"""
+    now = time.time()
+    with db() as c:
+        n = c.execute("SELECT COUNT(*) FROM watch WHERE source='virtual' AND venue=? AND closed=0", (venue,)).fetchone()[0]
+        dup = c.execute("SELECT 1 FROM watch WHERE kind='surge' AND venue=? AND symbol=? AND (closed=0 OR start_ts>=?) LIMIT 1",
+                        (venue, sym, now - SURGE_COOLDOWN_MIN * 60)).fetchone()
+    if n >= SURGE_VIRTUAL_MAX or dup:
+        return
+    watch_add(venue, sym, m["p"], "SURGE", source="virtual", wid=f"virt|{venue}|{sym}|{int(now)}", kind="surge", stop_pct=surge_stop_pct(venue, m))
+
+
+# ---------- 대기 목록 ----------
+def _surge_prewatch(venue: str, m: dict, bench: dict, fails: list):
+    if "가격대" in fails or "거래대금" in fails or "이미 급등" in fails or "상한가 근처" in fails:
+        return None
+    if 0 <= m["near_hi"] <= 0.004 and m["volk"] >= SURGE_WL_VOLK and m["ret3"] >= 0.0025 and m["pos"] >= 0.6:
+        return "돌파 직전", f"거래량 {m['volk']:.1f}배 · 직전 고점 {m['near_hi']*100:.1f}% 아래에서 대기"
+    if m["sq"] <= 0.6 and m["vtr"] >= 1.4 and m["volk"] >= 1.2 and m["pos"] >= 0.5:
+        return "수축 뒤 거래량 증가", f"변동폭 평소의 {m['sq']*100:.0f}%로 조여진 뒤 거래량 {m['vtr']:.1f}배↑"
+    if venue == "upbit" and bench.get("ok") and bench["r5"] >= 0.006 and -0.002 <= m["ret5"] <= 0.003 and m["volk"] >= 1.3:
+        return "BTC 선행", f"BTC 5분 {bench['r5']*100:+.1f}%인데 아직 {m['ret5']*100:+.1f}% (따라 오를 후보)"
+    return None
+
+
+def _wl_add(venue: str, sym: str, kind: str, price: float, note: str) -> bool:
+    now = time.time()
+    with db() as c:
+        if c.execute("SELECT 1 FROM surge_wl WHERE venue=? AND symbol=? AND fired=0 AND ts>=?", (venue, sym, now - SURGE_WL_TTL * 60)).fetchone():
+            return False
+        if c.execute("SELECT COUNT(*) FROM surge_wl WHERE venue=? AND fired=0 AND ts>=?", (venue, now - SURGE_WL_TTL * 60)).fetchone()[0] >= SURGE_WL_MAX:
+            return False
+        c.execute("INSERT OR IGNORE INTO surge_wl(venue, symbol, ts, kind, price, note) VALUES(?,?,?,?,?,?)", (venue, sym, now, kind, price, note))
+    return True
+
+
+def _wl_digest(venue: str):
+    pend = SG["wl_pending"][venue]
+    if not (SURGE_WL_ALERT and pend) or time.time() - SG["wl_sent"][venue] < 600:
+        return
+    icon, vname = VENUE_META[venue]
+    lines = [f"👀 <b>곧 움직일 수 있는 후보</b> {icon} {vname} (30분 안에 급등 조건 근접 · 아직 매수 신호 아님)"]
+    for sym, kind, note in pend[:4]:
+        lines.append(f"• <b>{html.escape(fmt_symbol(venue, sym))}</b> — {kind}: {html.escape(note)}")
+    lines.append("조건이 다 맞으면 🚀급등 포착 으로 알려드려요.")
+    send_telegram("\n".join(lines))
+    SG["wl_sent"][venue] = time.time()
+    SG["wl_pending"][venue] = []
+
+
+def wl_stats(venue=None, hours: int = 24) -> tuple:
+    now = time.time()
+    q = "SELECT fired, ts FROM surge_wl WHERE ts>=?"
+    args = [now - hours * 3600]
+    if venue:
+        q += " AND venue=?"
+        args.append(venue)
+    with db() as c:
+        rows = c.execute(q, args).fetchall()
+    matured = [r for r in rows if r[0] == 1 or r[1] + SURGE_WL_TTL * 60 < now]
+    return sum(1 for r in matured if r[0] == 1), len(matured)
+
+
+# ---------- 훑기 ----------
+def surge_session(venue: str, now_kst: datetime):
+    if venue == "upbit":
+        return True, ""
+    if venue == "kr_stock":
+        if now_kst.weekday() >= 5:
+            return False, "휴장"
+        hm = now_kst.hour * 100 + now_kst.minute
+        if hm < SURGE_KR_START:
+            return False, "장 시작 전·직후 (분봉 기준선 쌓는 중)"
+        if hm > SURGE_KR_END:
+            return False, "장 마감 임박 (신규 진입 중단)"
+        return True, ""
+    ny = now_kst.astimezone(NYT)
+    if ny.weekday() >= 5:
+        return False, "휴장"
+    hm = ny.hour * 100 + ny.minute
+    if hm < SURGE_US_START:
+        return False, "장 시작 전·직후 (분봉 기준선 쌓는 중)"
+    if hm > SURGE_US_END:
+        return False, "장 마감 임박 (신규 진입 중단)"
+    return True, ""
+
+
+def surge_cycle(venue: str, now_kst: datetime):
+    st = SG["v"][venue]
+    ok, why = surge_session(venue, now_kst)
+    st["time"] = now_kst.strftime("%H:%M:%S")
+    st["session"], st["why"] = ok, why
+    st["budget_cut"] = False
+    if not ok:
+        return
+    t0 = time.time()
+    uni = surge_universe(venue)
+    bench = _surge_bench(venue)
+    pause = surge_pause_reason(venue, bench)
+    rej, cands, scanned, near = defaultdict(int), [], 0, 0
+    stale = 150 if venue == "upbit" else 300
+    for sym, dchg in uni:
+        if time.time() - t0 > SURGE_BUDGET:
+            st["budget_cut"] = True
+            break
+        try:
+            bars = [b for b in _fetch_minutes(venue, sym, 45) if b[4] > 0]
+        except Exception as e:
+            SG["err"] += 1
+            note_error(f"급등 시세 {sym}", e)
+            continue
+        scanned += 1
+        if not bars or time.time() - bars[-1][0] > stale:
+            rej["데이터 부족"] += 1
+            continue
+        m = surge_metrics(bars, venue)
+        if not m:
+            rej["데이터 부족"] += 1
+            continue
+        okc, fails, score = surge_check(venue, m, dchg)
+        if okc:
+            cands.append((score, sym, m, dchg))
+            continue
+        for key in SG_REJ_ORDER:
+            if key in fails:
+                rej[key] += 1
+                break
+        if len(fails) <= 1 and fails and fails[0] in ("거래량", "상승폭", "고점돌파"):
+            near += 1
+        if SURGE_WL_ENABLE:
+            pw = _surge_prewatch(venue, m, bench, fails)
+            if pw and _wl_add(venue, sym, pw[0], m["p"], pw[1]):
+                SG["wl_pending"][venue].append((sym, pw[0], pw[1]))
+    st.update({"symbols": scanned, "uni": len(uni), "cands": len(cands), "rej": dict(rej), "near": near, "pause": pause,
+               "bench": bench, "secs": round(time.time() - t0)})
+    sent = 0
+    st.setdefault("blocked", defaultdict(int))
+    cands.sort(key=lambda x: -x[0])
+    for score, sym, m, dchg in cands:
+        reason, virt = _surge_block(venue, sym)
+        if pause and not reason:
+            reason, virt = pause, True
+        if reason:
+            st["blocked"][reason.split(" ")[0] if reason.startswith(("연속", "오늘", "시장")) else reason] += 1
+            if virt:
+                surge_virtual(venue, sym, m)
+            continue
+        if sent >= SURGE_MAX_PER_CYCLE:
+            surge_virtual(venue, sym, m)                # 같은 순간 여러 개면 2등부터는 가상 추적만
+            st["blocked"]["동시 후보(2등 이하)"] += 1
+            continue
+        surge_alert(venue, sym, m, dchg)
+        sent += 1
+    st["sent_total"] = st.get("sent_total", 0) + sent
+    st["last_sent_ts"] = time.time() if sent else st.get("last_sent_ts")
+    _wl_digest(venue)
+
+
+def surge_loop(venue: str, delay: float):
+    time.sleep(delay)
+    while True:
+        t0 = time.time()
+        if SURGE_ENABLE:
+            try:
+                surge_cycle(venue, datetime.now(KST))
+                SG["last"] = datetime.now(KST).strftime("%H:%M:%S")
+            except Exception as e:
+                SG["err"] += 1
+                note_error(f"급등 {venue}", e)
+                logger.exception("surge cycle error")
+        time.sleep(max(3, SURGE_EVERY - (time.time() - t0)))
+
+
+# ---------- 성적·자동 튜닝 ----------
+def _surge_perf(venue=None, source="surge", days: int = 7, since: float = None) -> list:
+    cutoff = since if since is not None else time.time() - days * 86400
+    q = "SELECT exit_ret FROM watch WHERE kind='surge' AND source=? AND closed=1 AND exit_ret IS NOT NULL AND closed_ts>=?"
+    args = [source, cutoff]
+    if venue:
+        q += " AND venue=?"
+        args.append(venue)
+    with db() as c:
+        return [r[0] for r in c.execute(q, args).fetchall()]
+
+
+def surge_tune():
+    for v in VENUES:
+        try:
+            since = float(state_get(f"surge_adj_ts_{v}", "0") or 0)
+            xs = _surge_perf(v, "surge", 14, since=max(since, time.time() - 14 * 86400))
+            if len(xs) < SURGE_TUNE_MIN_N:
+                continue
+            avg, win = sum(xs) / len(xs), sum(1 for x in xs if x > 0) / len(xs)
+            cur = SG["adj"].get(v, 0.0)
+            new = cur
+            if avg < -0.003:
+                new = min(cur + 0.5, 2.0)
+            elif avg > 0.004 and win >= 0.4:
+                new = max(cur - 0.25, -0.5)
+            state_set(f"surge_adj_ts_{v}", str(time.time()))
+            if new != cur:
+                SG["adj"][v] = new
+                state_set(f"surge_adj_{v}", str(new))
+                txt = f"{VENUE_META[v][1]} 거래량 기준 {volk_thr(v) - (new - cur):.1f}배 → {volk_thr(v):.1f}배 (최근 {len(xs)}건 평균 {avg*100:+.2f}%, 승률 {win*100:.0f}%)"
+                SG["tune_log"].appendleft(f"{datetime.now(KST).strftime('%m-%d %H:%M')} {txt}")
+                with db() as c:
+                    c.execute("INSERT INTO tuner_log VALUES(?,?,?,?)", (datetime.now(UTC).isoformat(), "surge_tune", v, txt))
+                send_telegram(f"🔧 <b>급등 기준 자동 조정</b>\n• {html.escape(txt)}")
+        except Exception as e:
+            note_error(f"급등 튜닝 {v}", e)
+
+
+# ---------- 응답 ----------
+def _perf_line(xs: list) -> str:
+    if not xs:
+        return "표본 없음"
+    return f"{len(xs)}건 · 승률 {sum(1 for x in xs if x > 0)/len(xs)*100:.0f}% · 평균 {sum(xs)/len(xs)*100:+.2f}% · 합계 {sum(xs)*100:+.1f}%p"
+
+
+def build_surge_reply() -> str:
+    lines = [f"🚀 <b>급등 단타 현황</b> ({VERSION}) · {'켜짐' if SURGE_ENABLE else '꺼짐'} · 마지막 확인 {SG['last'] or '-'} · 오류 {SG['err']}"]
+    for v in VENUES:
+        st = SG["v"][v]
+        icon, name = VENUE_META[v]
+        if not st:
+            lines.append(f"\n{icon} <b>{name}</b> · 아직 확인 전")
+            continue
+        if not st.get("session"):
+            lines.append(f"\n{icon} <b>{name}</b> · 쉬는 중: {st.get('why') or '-'}")
+        else:
+            lines.append(f"\n{icon} <b>{name}</b> · {st.get('time', '-')} · 종목 {st.get('symbols', 0)}/{st.get('uni', 0)} ({st.get('uni_src', '-')}) · {st.get('secs', 0)}초")
+            lines.append(f"• 조건 통과 {st.get('cands', 0)} → 알림 {st.get('sent_total', 0)}건(누적) · 기준 근접(1개만 부족) {st.get('near', 0)}")
+            rej = st.get("rej") or {}
+            if rej:
+                lines.append("• 탈락 사유: " + " · ".join(f"{k} {n}" for k, n in sorted(rej.items(), key=lambda kv: -kv[1])[:5]))
+            if st.get("pause"):
+                lines.append(f"• ⏸ <b>{html.escape(st['pause'])}</b>")
+            bl = st.get("blocked") or {}
+            if bl:
+                lines.append("• 차단 누적: " + " · ".join(f"{html.escape(k)} {n}" for k, n in bl.items()))
+            b = st.get("bench") or {}
+            if b.get("ok"):
+                lines.append(f"• 시장 흐름({BENCH[v].split('/')[0]}) 30분 {b['ret30']*100:+.2f}% (z {b['z']:+.1f})")
+            if st.get("budget_cut"):
+                lines.append("• ⚠️ 시간 제한으로 일부 종목은 이번 회차에서 건너뜀")
+        lines.append(f"• 기준: 거래량 ≥{volk_thr(v):.1f}배(조정 {SG['adj'].get(v, 0):+.2f}) · 3분 ≥+{SG_MIN3[v]*100:.1f}% · 분당 거래대금 ≥{_fmt_money(v, SG_TURN[v])} · 직전 고점 돌파")
+        real, virt = _surge_perf(v, "surge"), _surge_perf(v, "virtual")
+        lines.append(f"• 최근 7일 실제: {_perf_line(real)}")
+        if virt:
+            verdict = ""
+            if real:
+                verdict = " → 차단이 도움됨" if sum(virt) / len(virt) < sum(real) / len(real) else " → 차단이 손해일 수 있음"
+            lines.append(f"• 차단돼 가상 추적: {_perf_line(virt)}{verdict}")
+    with db() as c:
+        opn = c.execute("SELECT venue, symbol, entry_price, peak, start_ts, state FROM watch WHERE kind='surge' AND source='surge' AND closed=0 ORDER BY start_ts").fetchall()
+        wl = c.execute("SELECT venue, symbol, kind, ts FROM surge_wl WHERE fired=0 AND ts>=? ORDER BY ts DESC", (time.time() - SURGE_WL_TTL * 60,)).fetchall()
+    if opn:
+        lines.append("\n📍 <b>따라가는 중</b>")
+        for v, sym, ep, pk, ts, state in opn:
+            px = None
+            try:
+                px = ADAPTERS[v].fetch_live_price(sym)
+            except Exception:
+                pass
+            lines.append(f"• {VENUE_META[v][0]} {html.escape(fmt_symbol(v, sym))} {((px/ep-1)*100 if px else 0):+.1f}% (고점 {(pk/ep-1)*100:+.1f}%) · {int((time.time()-ts)//60)}분째" + (" · 🟢이익 잠금" if state == "hold_up" else ""))
+    if wl:
+        lines.append("\n👀 <b>대기 목록</b> (곧 움직일 후보)")
+        for v, sym, kind, ts in wl[:6]:
+            lines.append(f"• {VENUE_META[v][0]} {html.escape(fmt_symbol(v, sym))} — {kind} ({int((time.time()-ts)//60)}분 전)")
+    hit, tot = wl_stats()
+    if tot:
+        lines.append(f"• 대기 목록 적중(24시간): {hit}/{tot} ({hit/tot*100:.0f}%) — 실제 급등 알림으로 이어진 비율")
+    if SG["tune_log"]:
+        lines.append("\n🔧 최근 자동 조정: " + html.escape(SG["tune_log"][0]))
+    return "\n".join(lines)
+
+
+def surge_status_json() -> dict:
+    return {"last": SG["last"], "errors": SG["err"], "sent": SG["sent"], "adj": SG["adj"],
+            "venues": {v: {k: (dict(x) if isinstance(x, defaultdict) else x) for k, x in st.items() if k != "bench"} for v, st in SG["v"].items()}}
+
+
+def analyze_surge(v: str, sym: str) -> str:
+    bars = [b for b in _fetch_minutes(v, sym, 45) if b[4] > 0]
+    nm = html.escape(fmt_symbol(v, sym))
+    if len(bars) < SURGE_MIN_BARS or time.time() - bars[-1][0] > 600:
+        return f"⚠️ {nm}: 분봉이 부족하거나 지금 거래가 거의 없어요 (장 시작 직후·휴장·거래정지 가능)."
+    m = surge_metrics(bars, v)
+    if not m:
+        return f"⚠️ {nm}: 평소 거래량 기준선을 만들 분봉이 아직 부족해요."
+    okc, fails, score = surge_check(v, m, None)
+    vt = volk_thr(v)
+    stop = surge_stop_pct(v, m)
+    if okc:
+        head = f"🟢 <b>급등 조건 충족 — 지금이 자리</b> (시장가)\n• 손절 {fmt_price(v, m['p']*(1-stop))} (-{stop*100:.1f}%) · +{stop*100:.1f}% 넘으면 매도선 상향"
+    elif len(fails) <= 2 and not ({"가격대", "거래대금", "이미 급등", "윗꼬리"} & set(fails)):
+        head = "🟡 <b>지켜보기</b> — 거의 다 왔어요. 부족: " + ", ".join(fails)
+    elif "이미 급등" in fails:
+        head = "🔴 <b>이미 많이 오른 뒤</b> — 추격 금지 (눌림 뒤 다시 거래량 붙을 때만)"
+    else:
+        head = "⚪ <b>급등 자리 아님</b> — 부족: " + ", ".join(fails)
+    chk = lambda b: "✅" if b else "❌"
+    brk = "돌파" if m["breakout"] else ("까지 %.1f%% 남음" % (m["near_hi"] * 100))
+    return (f"🔎 <b>급등 단타 점검</b> {VENUE_META[v][0]} <b>{nm}</b>\n{head}\n"
+            f"• 현재 {fmt_price(v, m['p'])} · 3분 {m['ret3']*100:+.1f}% · 10분 {m['ret10']*100:+.1f}%\n"
+            f"• {chk(m['volk'] >= vt)} 거래량 평소의 {m['volk']:.1f}배 (기준 {vt:.1f}배)\n"
+            f"• {chk(m['ret3'] >= SG_MIN3[v])} 3분 상승 {m['ret3']*100:+.1f}% (기준 +{SG_MIN3[v]*100:.1f}%)\n"
+            f"• {chk(m['breakout'])} 직전 고점 {brk}\n"
+            f"• {chk(m['ups'] >= 2 and m['pos'] >= 0.6)} 상승봉 {m['ups']}/3 · 종가 위치 {m['pos']*100:.0f}%\n"
+            f"• {chk(m['turn1'] >= SG_TURN[v])} 분당 거래대금 {_fmt_money(v, m['turn1'])} (기준 {_fmt_money(v, SG_TURN[v])})")
+
+
+def startup_message() -> str:
+    tok = "미사용"
+    if any(v in VENUES for v in ("kr_stock", "us_stock")):
+        tok = "정상" if ADAPTERS["kr_stock"]._get_token() else f"⚠️ 실패 ({STATE['kis_token_err']})"
+    return (f"🟢 <b>급등 단타 봇 가동 ({VERSION})</b>\n"
+            f"• 대상: 업비트 · 국내 · 미국 — 1분봉 {SURGE_EVERY}초마다 훑기 (순위 API + 업비트 전체 시세)\n"
+            f"• 포착: 거래량 급증({SG_VOLK['upbit']:.1f}/{SG_VOLK['kr_stock']:.0f}/{SG_VOLK['us_stock']:.0f}배↑) + 3분 상승 + 직전 고점 돌파 + 매수 우위\n"
+            f"• 진입: 알림 즉시 시장가 · 손절은 변동성 기준 (코인 -1.0~2.5%, 주식 -1.2~3.0%)\n"
+            f"• 청산: 이익 잠금 → 고점 추적, 불발·탄력 없음·윗꼬리 폭발·{SURGE_MAX_HOLD_MIN}분·장 마감 전 정리 (20초 확인, 알림 자동)\n"
+            f"• 방어: 연속 손절 {SURGE_LOSS_STREAK}회 {SURGE_PAUSE_MIN}분 휴식 · 하루 -{SURGE_DAY_LOSS*100:.0f}%p 한도 · 시장 급락 시 중단 · 쿨다운 {SURGE_COOLDOWN_MIN}분 · 동시 {SURGE_MAX_OPEN}종목\n"
+            f"• 대기 목록: 곧 움직일 후보(돌파 직전·수축 뒤 거래량 증가·BTC 선행)를 {SURGE_WL_TTL}분간 보관하고 적중률 집계\n"
+            f"• 국내는 09:12부터, 미국은 개장 12분 뒤부터 신호가 나와요 (평소 거래량 기준선 확보)\n"
+            f"• 한국투자 API: {tok}\n"
+            f"• 명령어: /급등 /동행 /분석 종목 /감시 /상태 /도움")
+
+
+HELP_TXT = ("🧭 <b>명령어</b>\n"
+            "• /급등 — 지금 훑는 현황·탈락 사유·성적·대기 목록·차단 효과\n"
+            "• /분석 종목 — 급등 단타 기준으로 점검 (그냥 '삼성전자', 'BTC'처럼 보내도 됨)\n"
+            "• 샀다 [가격] — 방금 알림 종목의 매수가 보정 (예: 샀다 · 샀다 71000 · BTC 샀다)\n"
+            "• /동행 — 따라가는 종목의 지금 상태\n"
+            "• /감시 종목 [매수가] — 직접 산 종목도 따라가기 · /감시해제 종목\n"
+            "• /상태 — 봇 가동·API·텔레그램 상태\n"
+            "• /테스트 — 알림 수신 테스트")
+
+_old_status_reply = build_status_reply
+
+
+def build_status_reply() -> str:
+    head = [f"🤖 <b>봇 상태 ({VERSION})</b>",
+            f"• 가동: {STATE['started_at'].strftime('%m-%d %H:%M')}부터",
+            f"• 텔레그램: 발송 {TG_STATS['sent']} · 실패 {TG_STATS['failed']} · 대기 {TG_Q.qsize()} · 명령 수신 {TG_STATS['poll_ok'] or '-'}",
+            f"• 한국투자 API 토큰: " + ("정상" if STATE["kis_token_ok"] else ("미확인" if STATE["kis_token_ok"] is None else f"⚠️ 실패 ({STATE['kis_token_err']})"))
+            + f" (조회 {KIS_STATS['ok']}건, 한도 대기 {KIS_STATS['rate_limited']}회)",
+            f"• 알림 채팅방: {CHAT_ID or '⚠️ 미등록 (아무 명령이나 보내면 자동 등록)'}",
+            f"• 실시간 동행: {'켜짐' if WATCH_ENABLE else '꺼짐'} · {WATCH_EVERY}초 간격 · 마지막 {WATCH_STATS['last'] or '-'} · 오류 {WATCH_STATS['err']}"]
+    if STATE["errors"]:
+        head.append("⚠️ 최근 오류")
+        head += [f"  {html.escape(e)}" for e in list(STATE["errors"])[:3]]
+    if TG_STATS["last_err"]:
+        head.append(f"  텔레그램: {html.escape(TG_STATS['last_err'])}")
+    if HOURLY_ENABLE:
+        return _old_status_reply() + "\n\n" + build_surge_reply()
+    return "\n".join(head) + "\n\n" + build_surge_reply()
+
+
+@app.route("/surge")
+def surge_route():
+    return jsonify(surge_status_json())
+
+
 init_db()
 init_watch_db()
+init_surge_db()
 load_chat_id()
 load_feat_model()
 start_background()
