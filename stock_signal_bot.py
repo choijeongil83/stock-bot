@@ -71,7 +71,7 @@ except ImportError:
 #   3) 방어: 연속 손절 휴식·하루 손실 한도·시장 급락 중단·쿨다운·동시 보유 상한, 차단 신호는 가상 추적해 효과 비교
 #   4) 대기 목록(곧 움직일 후보) + 적중률 집계, 거래량 기준 자동 조정, /급등 현황
 # ============================================================
-VERSION = "SURGE-V2.0"
+VERSION = "SURGE-V2.5"
 app = Flask(__name__)
 UTC = timezone.utc
 KST = ZoneInfo("Asia/Seoul")
@@ -2485,6 +2485,10 @@ def background_loop():
             surge_tune()
         except Exception as e:
             note_error("급등 튜닝", e)
+        try:
+            surge_learn()
+        except Exception as e:
+            note_error("급등 학습", e)
     while True:
         try:
             scan_once()
@@ -2563,19 +2567,20 @@ def init_watch_db():
             peak REAL, half INTEGER DEFAULT 0, half_px REAL, state TEXT, advice TEXT, advice_ts REAL,
             closed INTEGER DEFAULT 0, exit_px REAL, exit_ret REAL, exit_why TEXT, closed_ts REAL)""")
         wcols = {r[1] for r in c.execute("PRAGMA table_info(watch)").fetchall()}
-        for col, ctype in (("kind", "TEXT"), ("stop_pct", "REAL")):
+        for col, ctype in (("kind", "TEXT"), ("stop_pct", "REAL"), ("feat_json", "TEXT"), ("path_json", "TEXT"), ("mae", "REAL"), ("mfe", "REAL"), ("post_done", "INTEGER"), ("bought", "INTEGER")):
             if col not in wcols:
                 c.execute(f"ALTER TABLE watch ADD COLUMN {col} {ctype}")
         c.execute("CREATE INDEX IF NOT EXISTS idx_watch_open ON watch(closed, venue)")
 
 
 def watch_add(venue: str, symbol: str, entry_price: float, setup: str = "", source: str = "signal", wid: str = None,
-              kind: str = "", stop_pct: float = None):
+              kind: str = "", stop_pct: float = None, feat: dict = None):
     wid = wid or f"{source}|{venue}|{symbol}|{int(time.time())}"
     with db() as c:
-        c.execute("""INSERT OR IGNORE INTO watch(wid, venue, symbol, setup, source, entry_price, start_ts, peak, state, advice, advice_ts, kind, stop_pct)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                  (wid, venue, symbol, setup, source, float(entry_price), time.time(), float(entry_price), "new", "", 0.0, kind, stop_pct))
+        c.execute("""INSERT OR IGNORE INTO watch(wid, venue, symbol, setup, source, entry_price, start_ts, peak, state, advice, advice_ts, kind, stop_pct, feat_json)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  (wid, venue, symbol, setup, source, float(entry_price), time.time(), float(entry_price), "new", "", 0.0, kind, stop_pct,
+                   json.dumps(feat) if feat else None))
     return wid
 
 
@@ -2739,9 +2744,9 @@ def _watch_msg(w, act, why, r):
 
 def watch_tick():
     with db() as c:
-        rows = c.execute("""SELECT wid, venue, symbol, setup, source, entry_price, start_ts, peak, half, half_px, state, advice, advice_ts, kind, stop_pct
+        rows = c.execute("""SELECT wid, venue, symbol, setup, source, entry_price, start_ts, peak, half, half_px, state, advice, advice_ts, kind, stop_pct, bought
                             FROM watch WHERE closed=0""").fetchall()
-    cols = ("wid", "venue", "symbol", "setup", "source", "entry_price", "start_ts", "peak", "half", "half_px", "state", "advice", "advice_ts", "kind", "stop_pct")
+    cols = ("wid", "venue", "symbol", "setup", "source", "entry_price", "start_ts", "peak", "half", "half_px", "state", "advice", "advice_ts", "kind", "stop_pct", "bought")
     now = time.time()
     now_kst = datetime.now(KST)
     for row in rows:
@@ -2767,10 +2772,14 @@ def watch_tick():
             w["peak"] = max([w["peak"]] + [(b[4] if w.get("kind") == "surge" else b[2]) for b in since])   # 급등: 종가 기준 고점(윗꼬리 한 번에 속지 않게)
             act, why = watch_decide(w, r, now)
             upd = {"peak": w["peak"]}
+            if w.get("kind") == "surge":
+                _path_add(w["wid"], (now - w["start_ts"]) / 60.0, r["p"] / w["entry_price"] - 1)
             send = False
             if act in ("sell_all", "sell_half"):
                 send = True
-            if w["source"] == "virtual":                     # 가상 추적(차단된 신호)은 알림 없이 기록만
+            if w.get("kind") == "surge" and not w.get("bought"):   # V2.5: 산다고 하신 것만 알림 — 나머지는 조용히 따라가며 학습
+                send = False
+            elif w["source"] in ("virtual", "shadow"):          # 가상 추적(차단된 신호)은 알림 없이 기록만
                 send = False
             elif act in ("hold_up", "hold") and act != w["state"] and now - (w["advice_ts"] or 0) >= WATCH_MSG_GAP:
                 send = act == "hold_up" or w["state"] in ("weak",)   # 단순 '대기'는 약세에서 회복했을 때만 알림
@@ -2781,6 +2790,8 @@ def watch_tick():
                 rr = r["p"] / w["entry_price"] - 1
                 net = (0.5 * half_r + 0.5 * rr if half_r is not None else rr) - (SG_FEE[w["venue"]] if w.get("kind") == "surge" else FEE_SLIPPAGE.get(w["venue"], 0.0015))
                 upd.update({"closed": 1, "exit_px": r["p"], "exit_ret": round(net, 5), "exit_why": why, "closed_ts": now, "state": "closed"})
+                if w.get("kind") == "surge" and PATHS.get(w["wid"]):
+                    upd["path_json"] = json.dumps(PATHS[w["wid"]])
             elif act in ("hold_up", "hold"):
                 upd["state"] = act
             elif r["mom"] == "약" and w.get("kind") != "surge":
@@ -2801,6 +2812,10 @@ def watch_tick():
         except Exception as e:
             WATCH_STATS["err"] += 1
             note_error(f"동행 {w['symbol']}", e)
+    try:
+        _post_track(now)
+    except Exception as e:
+        note_error("사후 추적", e)
     WATCH_STATS["loops"] += 1
     WATCH_STATS["last"] = datetime.now(KST).strftime("%H:%M:%S")
 
@@ -3179,9 +3194,9 @@ def bought_handle(text: str) -> bool:
         send_telegram(f"⚠️ 매수가({fmt_price(v, price)})와 현재가({fmt_price(v, live)}) 차이가 30%를 넘어요. 가격 확인 후 다시 보내 주세요.")
         return True
     with db() as c:                                      # 이미 따라가는 중이면 매수가만 바로잡기
-        row = c.execute("SELECT wid FROM watch WHERE closed=0 AND venue=? AND symbol=? ORDER BY start_ts DESC LIMIT 1", (v, sym)).fetchone()
+        row = c.execute("SELECT wid FROM watch WHERE closed=0 AND venue=? AND symbol=? AND source NOT IN ('virtual','shadow') ORDER BY start_ts DESC LIMIT 1", (v, sym)).fetchone()
         if row:
-            c.execute("UPDATE watch SET entry_price=?, peak=MAX(peak, ?), source=CASE WHEN source='signal' THEN 'signal' ELSE 'bought' END WHERE wid=?",
+            c.execute("UPDATE watch SET bought=1, entry_price=?, peak=MAX(peak, ?), source=CASE WHEN source IN ('signal','surge') THEN source ELSE 'bought' END WHERE wid=?",
                       (float(price), float(price), row[0]))
     if not row:
         with db() as c:                                  # V1.8.1: 아직 열린 자동 신호면 그 신호에 묶기 (고정 규칙 알림 대신 동행 알림, /동행 비교용)
@@ -3475,25 +3490,39 @@ SURGE_ENABLE = os.getenv("SURGE_ENABLE", "1") == "1"
 SURGE_EVERY = int(os.getenv("SURGE_EVERY", "20"))
 SURGE_BUDGET = float(os.getenv("SURGE_BUDGET", "40"))              # 한 번 훑는 데 쓸 수 있는 최대 시간(초)
 SURGE_MIN_BARS = int(os.getenv("SURGE_MIN_BARS", "12"))
-SURGE_MAX_PER_CYCLE = int(os.getenv("SURGE_MAX_PER_CYCLE", "1"))
-SURGE_MAX_OPEN = int(os.getenv("SURGE_MAX_OPEN", "3"))
-SURGE_HOUR_CAP = int(os.getenv("SURGE_HOUR_CAP", "8"))
+SURGE_MAX_PER_CYCLE = int(os.getenv("SURGE_MAX_PER_CYCLE", "3"))
+SURGE_MAX_OPEN = int(os.getenv("SURGE_MAX_OPEN", "10"))
+SURGE_HOUR_CAP = int(os.getenv("SURGE_HOUR_CAP", "30"))
 SURGE_COOLDOWN_MIN = int(os.getenv("SURGE_COOLDOWN_MIN", "30"))
-SURGE_MAX_HOLD_MIN = int(os.getenv("SURGE_MAX_HOLD_MIN", "45"))
-SURGE_FAILFAST_MIN = float(os.getenv("SURGE_FAILFAST_MIN", "3"))
-SURGE_NOPROG_MIN = float(os.getenv("SURGE_NOPROG_MIN", "10"))
+SURGE_MAX_HOLD_MIN = int(os.getenv("SURGE_MAX_HOLD_MIN", "0"))                # 0 = 보유 시간 제한 없음 (사신 종목)
+SURGE_TRACK_MAX_MIN = float(os.getenv("SURGE_TRACK_MAX_MIN", "180"))     # 안 사신 추적(학습용)만 이 시간 뒤 종료
+SURGE_TRAIL_CAP = float(os.getenv("SURGE_TRAIL_CAP", "0.05"))           # 이익 잠금·추적 계산에 쓰는 손절폭 상한 (손절이 10%여도 추적은 이 폭 기준)
+SURGE_STOP_ABS_MAX = float(os.getenv("SURGE_STOP_ABS_MAX", "0.12"))
+SURGE_FAILFAST_MIN = float(os.getenv("SURGE_FAILFAST_MIN", "0"))
+SURGE_NOPROG_MIN = float(os.getenv("SURGE_NOPROG_MIN", "0"))
 SURGE_LOSS_STREAK = int(os.getenv("SURGE_LOSS_STREAK", "3"))
 SURGE_PAUSE_MIN = int(os.getenv("SURGE_PAUSE_MIN", "30"))
 SURGE_DAY_LOSS = float(os.getenv("SURGE_DAY_LOSS", "0.06"))
 SURGE_REGIME_Z = float(os.getenv("SURGE_REGIME_Z", "-2.0"))
-SURGE_LOCK_R = float(os.getenv("SURGE_LOCK_R", "1.0"))
-SURGE_STOP_K = float(os.getenv("SURGE_STOP_K", "5.0"))             # 손절폭 = 최근 1분 평균 변동폭 × K (아래 상·하한 안에서)
+SURGE_LOCK_R = float(os.getenv("SURGE_LOCK_R", "0.8"))
+SURGE_STOP_K = float(os.getenv("SURGE_STOP_K", "12.0"))             # 손절폭 = 최근 1분 평균 변동폭 × K (아래 상·하한 안에서)
 SURGE_VIRTUAL_MAX = int(os.getenv("SURGE_VIRTUAL_MAX", "6"))
 SURGE_WL_ENABLE = os.getenv("SURGE_WL_ENABLE", "1") == "1"
 SURGE_WL_ALERT = os.getenv("SURGE_WL_ALERT", "1") == "1"
 SURGE_WL_TTL = int(os.getenv("SURGE_WL_TTL", "30"))                # 대기 목록 보관(분)
-SURGE_WL_MAX = int(os.getenv("SURGE_WL_MAX", "8"))
-SURGE_WL_VOLK = float(os.getenv("SURGE_WL_VOLK", "2.0"))
+SURGE_REQUIRE_WL = os.getenv("SURGE_REQUIRE_WL", "0") == "1"        # 대기 목록(사전 신호)에 먼저 올라온 종목만 급등 알림 → 알림 수↓·초기 진입
+SURGE_PRE_ENABLE = os.getenv("SURGE_PRE_ENABLE", "1") == "1"        # 선진입: 대기 목록('돌파 직전')에 오르는 순간 미리 들어가 있게 알림
+SURGE_PRE_KINDS = os.getenv("SURGE_PRE_KINDS", "돌파 직전")
+SURGE_PRE_MAX_MIN = float(os.getenv("SURGE_PRE_MAX_MIN", "30"))      # 이 시간 안에 급등이 안 오면 정리
+SURGE_PRE_STOP_K = float(os.getenv("SURGE_PRE_STOP_K", "1.0"))       # 선진입 손절폭 = 급등 손절폭 × K
+SURGE_PRE_MAX_OPEN = int(os.getenv("SURGE_PRE_MAX_OPEN", "6"))       # 시장당 동시 선진입 상한
+SURGE_WL_MAX = int(os.getenv("SURGE_WL_MAX", "5"))                # 시장당 동시 보관 수
+SURGE_WL_DIGEST_MIN = int(os.getenv("SURGE_WL_DIGEST_MIN", "30"))   # 같은 시장 후보 알림 최소 간격(분)
+SURGE_WL_SHOW = int(os.getenv("SURGE_WL_SHOW", "3"))               # 한 번에 보여줄 후보 수
+SURGE_WL_KINDS = os.getenv("SURGE_WL_KINDS", "돌파 직전")           # 알림으로 보낼 종류 (쉼표 구분: 돌파 직전,수축 뒤 거래량 증가,BTC 선행). 나머지는 /급등 에서만 보임
+SURGE_WL_NEAR = float(os.getenv("SURGE_WL_NEAR", "0.003"))         # 직전 고점까지 남은 거리 상한
+SURGE_WL_RET3 = float(os.getenv("SURGE_WL_RET3", "0.003"))
+SURGE_WL_VOLK = float(os.getenv("SURGE_WL_VOLK", "2.5"))
 SURGE_TUNE_MIN_N = int(os.getenv("SURGE_TUNE_MIN_N", "12"))
 SURGE_KR_START = int(os.getenv("SURGE_KR_START", "912"))           # 장 시작 후 기준선(분봉 12개)이 쌓인 뒤부터
 SURGE_KR_END = int(os.getenv("SURGE_KR_END", "1510"))
@@ -3513,8 +3542,8 @@ SG_MAX3 = _sv("SURGE_MAX3", 0.05, 0.08, 0.08)        # 3분에 이미 이만큼 
 SG_MAX10 = _sv("SURGE_MAX10", 0.08, 0.12, 0.12)      # 10분 기준 추격 한도
 SG_TURN = _sv("SURGE_TURN", 3e7, 5e7, 1.5e5)         # 분당 거래대금 하한 (원 / 원 / 달러)
 SG_PRICE = _sv("SURGE_PRICE", 300, 2000, 2.0)        # 호가 단위 부담이 큰 저가 종목 제외
-SG_STOP_LO = _sv("SURGE_STOP_LO", 0.010, 0.012, 0.012)
-SG_STOP_HI = _sv("SURGE_STOP_HI", 0.025, 0.030, 0.030)
+SG_STOP_LO = _sv("SURGE_STOP_LO", 0.03, 0.04, 0.04)
+SG_STOP_HI = _sv("SURGE_STOP_HI", 0.10, 0.10, 0.10)
 SG_FEE = _sv("SURGE_FEE", 0.0030, 0.0040, 0.0030)    # 수수료·세금·슬리피지 합 (왕복)
 SG_N = {k: int(x) for k, x in _sv("SURGE_N", 70, 60, 60).items()}   # 한 번에 훑는 종목 수
 SG_REGIME_MIN = _sv("SURGE_REGIME_MIN", 0.006, 0.003, 0.003)   # 시장 급락 판정에 필요한 최소 하락폭(30분)
@@ -3548,6 +3577,9 @@ def _f(x, d=0.0):
 
 
 def volk_thr(venue: str) -> float:
+    t = LRN["thr"][venue].get("volk")
+    if t:
+        return max(2.0, t)
     return max(2.0, SG_VOLK[venue] + SG["adj"].get(venue, 0.0))
 
 
@@ -3793,7 +3825,7 @@ def surge_check(venue: str, m: dict, day_chg=None):
         fails.append("거래대금")
     if m["volk"] < vt:
         fails.append("거래량")
-    if m["ret3"] < SG_MIN3[venue]:
+    if m["ret3"] < min3_thr(venue):
         fails.append("상승폭")
     if not m["breakout"]:
         fails.append("고점돌파")
@@ -3805,12 +3837,12 @@ def surge_check(venue: str, m: dict, day_chg=None):
         fails.append("윗꼬리")
     if venue == "kr_stock" and day_chg is not None and day_chg >= SURGE_LIMITUP:
         fails.append("상한가 근처")
-    score = min(m["volk"], 20.0) / vt + m["ret3"] / SG_MIN3[venue] + 0.5 * m["pos"] + 0.3 * m["ups"]
+    score = min(m["volk"], 20.0) / vt + m["ret3"] / min3_thr(venue) + 0.5 * m["pos"] + 0.3 * m["ups"]
     return (not fails), fails, score
 
 
 def surge_stop_pct(venue: str, m: dict) -> float:
-    return min(SG_STOP_HI[venue], max(SG_STOP_LO[venue], SURGE_STOP_K * m["atr"]))
+    return min(SURGE_STOP_ABS_MAX, min(SG_STOP_HI[venue], max(SG_STOP_LO[venue], SURGE_STOP_K * m["atr"])) * LRN["stopm"][venue])
 
 
 # ---------- 시장 흐름·방어 ----------
@@ -3887,40 +3919,60 @@ def surge_exit(w: dict, r: dict, now: float) -> tuple:
     v = w["venue"]
     e, p, peak = w["entry_price"], r["p"], w["peak"]
     stop = w.get("stop_pct") or SG_STOP_LO[v] * 1.3
+    tstop = min(stop, SURGE_TRAIL_CAP)                       # 잠금·추적 기준폭 (손절이 넓어도 이익은 이 폭으로 지킴)
     fee = SG_FEE[v]
     ret, pk = p / e - 1, peak / e - 1
-    mins = (now - w["start_ts"]) / 60.0
+    mins_tot = (now - w["start_ts"]) / 60.0
+    t_ref = (w.get("advice_ts") or w["start_ts"]) if w.get("setup") == "PRE_UP" else w["start_ts"]
+    mins = (now - t_ref) / 60.0                             # 급등이 시작된 뒤 경과(선진입은 시작 시점부터)
     bars = r.get("bars") or []
     cl = [b[4] for b in bars]
     down2 = len(cl) >= 3 and cl[-1] < cl[-2] < cl[-3]
     if ret <= -stop:
         return "sell_all", f"손절선 -{stop*100:.1f}% 이탈"
-    lock_on = pk >= stop * SURGE_LOCK_R
+    if not w.get("bought") and mins_tot >= SURGE_TRACK_MAX_MIN:
+        return "sell_all", "학습용 추적 종료 (안 사신 종목)"
+    if w.get("setup") == "PRE":                              # 선진입: 급등이 오는지 기다리는 단계
+        mm = surge_metrics(bars, v) if bars else None
+        if (mm and surge_check(v, mm, None)[0]) or pk >= tstop * SURGE_LOCK_R:
+            w["setup"] = "PRE_UP"
+            with db() as c:
+                c.execute("UPDATE watch SET setup='PRE_UP', advice_ts=? WHERE wid=?", (now, w["wid"]))
+                c.execute("UPDATE surge_wl SET fired=1, fire_ts=?, fire_px=? WHERE venue=? AND symbol=? AND fired=0 AND ts>=?",
+                          (now, p, v, w["symbol"], w["start_ts"] - SURGE_WL_TTL * 60))
+            if w.get("bought"):
+              send_telegram(f"🚀 <b>급등 시작 — 선진입 종목 보유 유지</b> {VENUE_META[v][0]} <b>{html.escape(fmt_symbol(v, w['symbol']))}</b>\n"
+                            f"• 지금 {fmt_price(v, p)} ({ret*100:+.1f}%) · 미리 들어간 보람이 있는 구간 — 이제부터 이익 잠금·고점 추적, 매도 타이밍은 알림으로")
+            return "none", ""
+        if mins_tot >= SURGE_PRE_MAX_MIN:
+            return "sell_all", f"급등이 {mins_tot:.0f}분 안에 안 왔어요 (선진입 {ret*100:+.1f}%) → 정리"
+        return "none", ""
+    lock_on = pk >= tstop * SURGE_LOCK_R
     floor = None
     if lock_on:
-        mult = 0.45 if pk >= 3 * stop else (0.55 if pk >= 2 * stop else 0.7)
-        trail = stop * mult
+        mult = 0.45 if pk >= 3 * tstop else (0.55 if pk >= 2 * tstop else 0.7)
+        trail = tstop * mult * LRN["trm"][v]
         be = e * (1 + fee)
         floor = max(be, peak * (1 - trail))
         if p <= floor:
             if floor <= be * 1.0005:
                 return "sell_all", "이익 잠금선(본전) 이탈 → 정리"
             return "sell_all", f"고점 +{pk*100:.1f}%에서 -{trail*100:.1f}% 밀림 → 이익 확정"
-    if len(bars) >= 6 and ret >= 0.8 * stop:               # 거래량 폭발 + 긴 윗꼬리 = 고점 신호
+    if len(bars) >= 6 and ret >= 0.8 * tstop:               # 거래량 폭발 + 긴 윗꼬리 = 고점 신호
         o_, h_, l_, c_, v_ = bars[-1][1], bars[-1][2], bars[-1][3], bars[-1][4], bars[-1][5]
         rg = h_ - l_
         prior_v = sorted(b[5] for b in bars[-21:-1])
         med_v = prior_v[len(prior_v) // 2] if prior_v else 0
         if rg > 0 and (h_ - max(o_, c_)) / rg >= 0.5 and med_v > 0 and v_ >= 3 * med_v and c_ < h_ * 0.995:
             return "sell_all", "거래량 폭발 + 긴 윗꼬리 → 고점 신호, 정리"
-    if ret > 0 and pk >= 0.5 * stop and down2 and r["vsurge"] < 1.0 and ret < pk * 0.6:
+    if ret > 0 and pk >= 0.5 * tstop and down2 and r["vsurge"] < 1.0 and ret < pk * 0.6:
         return "sell_all", "상승 힘 빠짐 (2분 연속 하락 + 거래량 식음) → 정리"
-    if mins >= SURGE_FAILFAST_MIN and ret <= -0.45 * stop and down2:
+    if SURGE_FAILFAST_MIN > 0 and mins >= SURGE_FAILFAST_MIN and ret <= -0.45 * stop and down2:
         return "sell_all", f"불발 (진입 후 {mins:.0f}분, {ret*100:+.1f}%에 하락 이어짐) → 손절선 전에 정리"
-    if mins >= SURGE_NOPROG_MIN and pk < 0.3 * stop:
+    if SURGE_NOPROG_MIN > 0 and mins >= SURGE_NOPROG_MIN and pk < 0.3 * tstop:
         return "sell_all", f"탄력 없음 ({mins:.0f}분 동안 최고 {pk*100:+.1f}%) → 정리"
-    if mins >= SURGE_MAX_HOLD_MIN:
-        return "sell_all", f"최대 보유 {SURGE_MAX_HOLD_MIN}분 → 정리"
+    if SURGE_MAX_HOLD_MIN > 0 and mins_tot >= SURGE_MAX_HOLD_MIN + (SURGE_PRE_MAX_MIN if w.get("setup") == "PRE_UP" else 0):
+        return "sell_all", f"최대 보유 시간 → 정리"
     if v != "upbit" and _stock_day_end(v, now):
         return "sell_all", "장 마감 전 정리 (당일 청산 원칙)"
     if lock_on:
@@ -3957,13 +4009,13 @@ def build_surge_message(venue: str, sym: str, m: dict, stop: float, wl, day_chg)
     sig.append(f"상승봉 {m['ups']}/3")
     sig.append(f"분당 거래대금 {_fmt_money(venue, m['turn1'])}")
     day = f" (오늘 {day_chg*100:+.1f}%)" if day_chg is not None else ""
-    lines = [f"🚀 <b>급등 포착 · 지금 시장가</b> (자동으로 따라가며 매도 알림)",
+    lines = [f"🚀 <b>급등 포착 · 지금 시장가</b> (사셨으면 '샀다' 보내세요 → 그때부터 매도 알림 · 안 사셔도 기록·학습은 계속)",
              f"{icon} {vname} · <b>{html.escape(fmt_symbol(venue, sym))}</b>",
              f"• 현재가 <b>{fmt_price(venue, p)}</b> · 3분 {m['ret3']*100:+.1f}% · 10분 {m['ret10']*100:+.1f}%{day}",
              "• " + " · ".join(sig),
              f"• 손절 <b>{fmt_price(venue, p*(1-stop))}</b> (-{stop*100:.1f}%) · +{stop*SURGE_LOCK_R*100:.1f}% 넘으면 매도선을 본전 위로 올리며 고점 추적",
              f"• 알림가 {fmt_price(venue, p*(1+0.4*stop))} (+{0.4*stop*100:.1f}%) 넘게 이미 올랐으면 건너뛰세요 (추격 금지)",
-             f"• 최대 {SURGE_MAX_HOLD_MIN}분" + (" · 장 마감 전 정리" if venue != "upbit" else "") + " · 20초마다 확인해 매도 시점 알림"]
+             "• 보유 시간·이익 상한 없음 — 20초마다 차트를 다시 보고 계속 들고 갈지 판단" + (" · 장 마감 전 정리" if venue != "upbit" else "")]
     if wl:
         lines.append(f"• 👀 대기 목록에 있던 종목 ({wl[0]}분 전 '{wl[1]}')")
     lines.append(f"• 체결가가 다르면 '샀다 가격' 으로 보내 주세요 (매수가 보정)")
@@ -3981,18 +4033,18 @@ def _wl_mark_fire(venue: str, sym: str, price: float):
     return int((now - row[0]) // 60), row[1]
 
 
-def surge_alert(venue: str, sym: str, m: dict, day_chg):
+def surge_alert(venue: str, sym: str, m: dict, day_chg, feat: dict = None):
     p = m["p"]
     stop = surge_stop_pct(venue, m)
     wl = _wl_mark_fire(venue, sym, p)
     wid = f"surge|{venue}|{sym}|{int(time.time())}"
-    watch_add(venue, sym, p, "SURGE", source="surge", wid=wid, kind="surge", stop_pct=stop)
+    watch_add(venue, sym, p, "SURGE", source="surge", wid=wid, kind="surge", stop_pct=stop, feat=feat)
     set_last_ctx(venue, sym, p, "SURGE", wid)
     send_telegram(build_surge_message(venue, sym, m, stop, wl, day_chg))
     SG["sent"] += 1
 
 
-def surge_virtual(venue: str, sym: str, m: dict):
+def surge_virtual(venue: str, sym: str, m: dict, feat: dict = None):
     """차단된 신호를 가상으로 따라가 '차단이 도움이 됐는지' 비교 (알림 없음)"""
     now = time.time()
     with db() as c:
@@ -4001,18 +4053,18 @@ def surge_virtual(venue: str, sym: str, m: dict):
                         (venue, sym, now - SURGE_COOLDOWN_MIN * 60)).fetchone()
     if n >= SURGE_VIRTUAL_MAX or dup:
         return
-    watch_add(venue, sym, m["p"], "SURGE", source="virtual", wid=f"virt|{venue}|{sym}|{int(now)}", kind="surge", stop_pct=surge_stop_pct(venue, m))
+    watch_add(venue, sym, m["p"], "SURGE", source="virtual", wid=f"virt|{venue}|{sym}|{int(now)}", kind="surge", stop_pct=surge_stop_pct(venue, m), feat=feat)
 
 
 # ---------- 대기 목록 ----------
 def _surge_prewatch(venue: str, m: dict, bench: dict, fails: list):
     if "가격대" in fails or "거래대금" in fails or "이미 급등" in fails or "상한가 근처" in fails:
         return None
-    if 0 <= m["near_hi"] <= 0.004 and m["volk"] >= SURGE_WL_VOLK and m["ret3"] >= 0.0025 and m["pos"] >= 0.6:
+    if 0 <= m["near_hi"] <= SURGE_WL_NEAR and m["volk"] >= SURGE_WL_VOLK and m["ret3"] >= SURGE_WL_RET3 and m["pos"] >= 0.6:
         return "돌파 직전", f"거래량 {m['volk']:.1f}배 · 직전 고점 {m['near_hi']*100:.1f}% 아래에서 대기"
-    if m["sq"] <= 0.6 and m["vtr"] >= 1.4 and m["volk"] >= 1.2 and m["pos"] >= 0.5:
+    if m["sq"] <= 0.5 and m["vtr"] >= 1.8 and m["volk"] >= 1.5 and m["pos"] >= 0.5:
         return "수축 뒤 거래량 증가", f"변동폭 평소의 {m['sq']*100:.0f}%로 조여진 뒤 거래량 {m['vtr']:.1f}배↑"
-    if venue == "upbit" and bench.get("ok") and bench["r5"] >= 0.006 and -0.002 <= m["ret5"] <= 0.003 and m["volk"] >= 1.3:
+    if venue == "upbit" and bench.get("ok") and bench["r5"] >= 0.01 and -0.002 <= m["ret5"] <= 0.003 and m["volk"] >= 1.5:
         return "BTC 선행", f"BTC 5분 {bench['r5']*100:+.1f}%인데 아직 {m['ret5']*100:+.1f}% (따라 오를 후보)"
     return None
 
@@ -4028,13 +4080,52 @@ def _wl_add(venue: str, sym: str, kind: str, price: float, note: str) -> bool:
     return True
 
 
+def surge_pre_entry(venue: str, sym: str, m: dict, note: str, pause) -> bool:
+    """대기 목록에 오른 종목에 급등 전 미리 진입 (시간 제한). 성공하면 True"""
+    if pause:
+        return False
+    reason, _ = _surge_block(venue, sym)
+    if reason:
+        return False
+    with db() as c:
+        n_pre = c.execute("SELECT COUNT(*) FROM watch WHERE setup IN ('PRE','PRE_UP') AND source='surge' AND venue=? AND closed=0", (venue,)).fetchone()[0]
+    if n_pre >= SURGE_PRE_MAX_OPEN:
+        return False
+    stop = max(0.005, surge_stop_pct(venue, m) * SURGE_PRE_STOP_K)
+    p = m["p"]
+    feat = surge_feat(venue, m, _bench_cached(venue), None, pre=1)
+    okm, _pm = surge_model_ok(venue, feat)
+    if not okm:
+        return False
+    wid = f"surge|{venue}|{sym}|{int(time.time())}"
+    watch_add(venue, sym, p, "PRE", source="surge", wid=wid, kind="surge", stop_pct=stop, feat=feat)
+    set_last_ctx(venue, sym, p, "PRE", wid)
+    icon, vname = VENUE_META[venue]
+    send_telegram(f"🎯 <b>선진입 후보 · 지금 시장가로 미리 들어가기</b> (급등 전)\n"
+                  f"{icon} {vname} · <b>{html.escape(fmt_symbol(venue, sym))}</b>\n"
+                  f"• 현재가 <b>{fmt_price(venue, p)}</b> · {html.escape(note)}\n"
+                  f"• 손절 <b>{fmt_price(venue, p*(1-stop))}</b> (-{stop*100:.1f}%) · 알림가 {fmt_price(venue, p*(1+0.4*stop))} 넘게 올랐으면 건너뛰세요\n"
+                  f"• 사셨으면 '샀다' 보내세요 · 급등이 오면 🚀 <b>보유 유지</b> + 이익 잠금·고점 추적 · {SURGE_PRE_MAX_MIN:.0f}분 안에 안 오면 정리 알림\n"
+                  f"• ⚠️ 확인 전 진입이라 불발이 잦을 수 있어요 (/급등 에서 선진입 성적 확인)")
+    SG["sent"] += 1
+    return True
+
+
+def _wl_active(venue: str, sym: str) -> bool:
+    with db() as c:
+        return c.execute("SELECT 1 FROM surge_wl WHERE venue=? AND symbol=? AND fired=0 AND ts>=? LIMIT 1",
+                         (venue, sym, time.time() - SURGE_WL_TTL * 60)).fetchone() is not None
+
+
 def _wl_digest(venue: str):
-    pend = SG["wl_pending"][venue]
-    if not (SURGE_WL_ALERT and pend) or time.time() - SG["wl_sent"][venue] < 600:
+    kinds = {k.strip() for k in SURGE_WL_KINDS.split(",") if k.strip()}
+    pend = [x for x in SG["wl_pending"][venue] if x[1] in kinds]
+    if not (SURGE_WL_ALERT and pend) or time.time() - SG["wl_sent"][venue] < SURGE_WL_DIGEST_MIN * 60:
+        SG["wl_pending"][venue] = pend[-SURGE_WL_SHOW * 2:]          # 쌓이기만 하고 못 보낸 것은 최근 것만 유지
         return
     icon, vname = VENUE_META[venue]
     lines = [f"👀 <b>곧 움직일 수 있는 후보</b> {icon} {vname} (30분 안에 급등 조건 근접 · 아직 매수 신호 아님)"]
-    for sym, kind, note in pend[:4]:
+    for sym, kind, note in pend[-SURGE_WL_SHOW:]:
         lines.append(f"• <b>{html.escape(fmt_symbol(venue, sym))}</b> — {kind}: {html.escape(note)}")
     lines.append("조건이 다 맞으면 🚀급등 포착 으로 알려드려요.")
     send_telegram("\n".join(lines))
@@ -4121,9 +4212,19 @@ def surge_cycle(venue: str, now_kst: datetime):
                 break
         if len(fails) <= 1 and fails and fails[0] in ("거래량", "상승폭", "고점돌파"):
             near += 1
+        if SURGE_SHADOW_ENABLE and len(fails) == 1 and not pause:
+            f0 = fails[0]
+            if (f0 == "거래량" and m["volk"] >= 0.6 * volk_thr(venue)) or (f0 == "상승폭" and m["ret3"] >= 0.6 * min3_thr(venue)) or f0 in ("고점돌파", "매수우위"):
+                try:
+                    _surge_shadow(venue, sym, m, bench, dchg)
+                except Exception as e:
+                    note_error("그림자 추적", e)
         if SURGE_WL_ENABLE:
             pw = _surge_prewatch(venue, m, bench, fails)
             if pw and _wl_add(venue, sym, pw[0], m["p"], pw[1]):
+                kinds_pre = {k.strip() for k in SURGE_PRE_KINDS.split(",") if k.strip()}
+                if SURGE_PRE_ENABLE and pw[0] in kinds_pre and surge_pre_entry(venue, sym, m, pw[1], pause):
+                    continue
                 SG["wl_pending"][venue].append((sym, pw[0], pw[1]))
     st.update({"symbols": scanned, "uni": len(uni), "cands": len(cands), "rej": dict(rej), "near": near, "pause": pause,
                "bench": bench, "secs": round(time.time() - t0)})
@@ -4131,19 +4232,26 @@ def surge_cycle(venue: str, now_kst: datetime):
     st.setdefault("blocked", defaultdict(int))
     cands.sort(key=lambda x: -x[0])
     for score, sym, m, dchg in cands:
+        feat = surge_feat(venue, m, bench, dchg)
         reason, virt = _surge_block(venue, sym)
         if pause and not reason:
             reason, virt = pause, True
+        if SURGE_REQUIRE_WL and not reason and not _wl_active(venue, sym):
+            reason, virt = "사전 신호 없던 급등(대기 목록 아님)", True
+        if not reason:
+            okm, pm = surge_model_ok(venue, feat)
+            if not okm:
+                reason, virt = f"학습 모델 예상 {pm*100:+.2f}%", True
         if reason:
-            st["blocked"][reason.split(" ")[0] if reason.startswith(("연속", "오늘", "시장")) else reason] += 1
+            st["blocked"][reason.split(" ")[0] if reason.startswith(("연속", "오늘", "시장", "학습")) else reason] += 1
             if virt:
-                surge_virtual(venue, sym, m)
+                surge_virtual(venue, sym, m, feat)
             continue
         if sent >= SURGE_MAX_PER_CYCLE:
-            surge_virtual(venue, sym, m)                # 같은 순간 여러 개면 2등부터는 가상 추적만
+            surge_virtual(venue, sym, m, feat)                # 같은 순간 여러 개면 2등부터는 가상 추적만
             st["blocked"]["동시 후보(2등 이하)"] += 1
             continue
-        surge_alert(venue, sym, m, dchg)
+        surge_alert(venue, sym, m, dchg, feat)
         sent += 1
     st["sent_total"] = st.get("sent_total", 0) + sent
     st["last_sent_ts"] = time.time() if sent else st.get("last_sent_ts")
@@ -4152,6 +4260,11 @@ def surge_cycle(venue: str, now_kst: datetime):
 
 def surge_loop(venue: str, delay: float):
     time.sleep(delay)
+    if not LRN["restored"] and CHAT_ID:
+        try:
+            _tg_restore()
+        except Exception as e:
+            note_error("학습 복원", e)
     while True:
         t0 = time.time()
         if SURGE_ENABLE:
@@ -4179,6 +4292,8 @@ def _surge_perf(venue=None, source="surge", days: int = 7, since: float = None) 
 
 def surge_tune():
     for v in VENUES:
+        if LRN["thr"][v].get("volk"):                        # V2.5: 학습 기준이 있으면 단순 조정은 쉼
+            continue
         try:
             since = float(state_get(f"surge_adj_ts_{v}", "0") or 0)
             xs = _surge_perf(v, "surge", 14, since=max(since, time.time() - 14 * 86400))
@@ -4202,6 +4317,449 @@ def surge_tune():
                 send_telegram(f"🔧 <b>급등 기준 자동 조정</b>\n• {html.escape(txt)}")
         except Exception as e:
             note_error(f"급등 튜닝 {v}", e)
+
+
+# ============================================================
+# 16. V2.5 학습 확장
+#   데이터: 실제 알림·선진입·차단된 신호(가상)·'한 가지만 모자란' 근접 후보(그림자) 전부를 같은 청산 규칙으로 끝까지 추적하고,
+#           진입 순간 특징(거래량·상승폭·종가 위치·수축도·시장 흐름·시간대 등)과 청산 뒤 20분까지의 가격 경로를 저장
+#   학습(시장별, 표본 40건 이상, 과거 70%로 학습 → 최근 30%로 검증, 통과할 때만 반영):
+#     1) 진입 모델: 특징 → 예상 순수익 회귀(릿지). 검증 상관 0.10↑ & 상위 절반이 하위 절반보다 좋을 때만 채택, 예상 수익 < 0이면 알림 차단(가상 추적은 계속)
+#     2) 거래량·3분 상승폭 기준: 후보 값별 성적(신뢰 하한 기준)으로 최적 기준 탐색 → 최근 구간에서 나빠지지 않을 때 절반만큼 이동
+#     3) 손절폭·추적폭 배수: 저장한 가격 경로로 여러 배수를 시뮬레이션 → 최근 구간에서 0.1%p 이상 좋을 때 절반만큼 이동
+#   저장: DB + 텔레그램 고정 메시지 백업(재배포 후 복원 시도)
+# ============================================================
+SURGE_LEARN_MIN_N = int(os.getenv("SURGE_LEARN_MIN_N", "40"))
+SURGE_LEARN_NEW_N = int(os.getenv("SURGE_LEARN_NEW_N", "10"))       # 지난 학습 뒤 새로 청산된 표본이 이만큼 있어야 다시 학습
+SURGE_LEARN_DAYS = int(os.getenv("SURGE_LEARN_DAYS", "14"))
+SURGE_MODEL_GATE = os.getenv("SURGE_MODEL_GATE", "1") == "1"
+SURGE_MODEL_MIN = float(os.getenv("SURGE_MODEL_MIN", "0.0"))         # 예상 순수익이 이 값 미만이면 알림 차단
+SURGE_SHADOW_ENABLE = os.getenv("SURGE_SHADOW_ENABLE", "1") == "1"
+SURGE_SHADOW_MAX = int(os.getenv("SURGE_SHADOW_MAX", "8"))           # 시장당 동시 그림자 추적
+SURGE_POST_MIN = float(os.getenv("SURGE_POST_MIN", "20"))
+SURGE_POST_WIN_MIN = float(os.getenv("SURGE_POST_WIN_MIN", "40"))   # 이익 청산은 더 오래 따라가 "너무 일찍 팔았나"를 학습            # 청산 뒤에도 이만큼 가격 경로 기록 (손절이 너무 좁았는지 학습)
+SURGE_BACKUP = os.getenv("SURGE_BACKUP", "1") == "1"
+SG_FEATS = ["volk_log", "ret3", "ret10", "pos", "ups", "uw", "turn_log", "sq", "vtr", "near_hi", "atr", "bench_z", "dchg", "pre", "hr_s", "hr_c"]
+SG_FEAT_KO = {"volk_log": "거래량 배수", "ret3": "3분 상승", "ret10": "10분 상승", "pos": "종가 위치", "ups": "상승봉 수", "uw": "윗꼬리",
+              "turn_log": "거래대금", "sq": "변동 수축도", "vtr": "거래량 증가 추세", "near_hi": "고점까지 거리", "atr": "1분 변동폭",
+              "bench_z": "시장 흐름", "dchg": "당일 등락", "pre": "선진입 여부", "hr_s": "시간대(sin)", "hr_c": "시간대(cos)"}
+PATHS = {}
+LRN = {"thr": {v: {} for v in SUPPORTED_VENUES}, "stopm": {v: 1.0 for v in SUPPORTED_VENUES}, "trm": {v: 1.0 for v in SUPPORTED_VENUES},
+       "model": {v: None for v in SUPPORTED_VENUES}, "report": {v: {} for v in SUPPORTED_VENUES}, "last_n": {v: 0 for v in SUPPORTED_VENUES},
+       "log": deque(maxlen=15), "restored": False, "backup": "", "last": None}
+
+
+def min3_thr(venue: str) -> float:
+    t = LRN["thr"][venue].get("min3")
+    return t if t else SG_MIN3[venue]
+
+
+def surge_feat(venue: str, m: dict, bench: dict, dchg, pre: int = 0) -> dict:
+    hr = datetime.fromtimestamp(time.time(), KST).hour
+    return {"volk_log": math.log(max(m["volk"], 0.1)), "ret3": m["ret3"] * 100, "ret10": m["ret10"] * 100, "pos": m["pos"], "ups": m["ups"],
+            "uw": m["uw"], "turn_log": math.log10(max(m["turn1"], 1.0) / SG_TURN[venue]), "sq": min(m["sq"], 3.0), "vtr": min(m["vtr"], 6.0),
+            "near_hi": max(-5.0, min(5.0, m["near_hi"] * 100)), "atr": m["atr"] * 100,
+            "bench_z": max(-3.0, min(3.0, (bench or {}).get("z", 0.0))), "dchg": max(-3.0, min(3.0, (dchg or 0.0) * 10)), "pre": pre,
+            "hr_s": math.sin(2 * math.pi * hr / 24), "hr_c": math.cos(2 * math.pi * hr / 24),
+            "stopm": LRN["stopm"][venue], "trm": LRN["trm"][venue]}
+
+
+def _bench_cached(venue: str) -> dict:
+    return (SG["bench"].get(venue) or (0, {}))[1]
+
+
+def _feat_vec(f: dict) -> list:
+    return [float(f.get(k, 0.0) or 0.0) for k in SG_FEATS]
+
+
+def _ridge_fit(X, y, lam: float = 10.0) -> dict:
+    X, y = np.asarray(X, float), np.asarray(y, float)
+    mu, sd = X.mean(0), X.std(0) + 1e-9
+    Z = (X - mu) / sd
+    ym = float(y.mean())
+    w = np.linalg.solve(Z.T @ Z + lam * np.eye(Z.shape[1]), Z.T @ (y - ym))
+    return {"mu": mu.tolist(), "sd": sd.tolist(), "w": w.tolist(), "b": ym}
+
+
+def _ridge_pred(mod: dict, x) -> float:
+    z = (np.asarray(x, float) - np.asarray(mod["mu"])) / np.asarray(mod["sd"])
+    return float(mod["b"] + z @ np.asarray(mod["w"]))
+
+
+def surge_model_ok(venue: str, f: dict):
+    mod = LRN["model"].get(venue)
+    if not (SURGE_MODEL_GATE and mod):
+        return True, None
+    p = _ridge_pred(mod, _feat_vec(f))
+    return p >= SURGE_MODEL_MIN, p
+
+
+# ---------- 기록: 경로·그림자·사후 추적 ----------
+def _path_add(wid: str, mins: float, ret: float):
+    pth = PATHS.setdefault(wid, [])
+    if len(pth) < 900:
+        pth.append([round(mins, 2), round(ret, 5)])
+
+
+def _post_track(now: float):
+    """청산된 급등 추적을 SURGE_POST_MIN분 더 따라가 경로를 완성 (손절·추적폭 학습용)"""
+    with db() as c:
+        rows = c.execute("""SELECT wid, venue, symbol, entry_price, start_ts, closed_ts, exit_ret, path_json FROM watch
+                            WHERE kind='surge' AND closed=1 AND COALESCE(post_done,0)=0""").fetchall()
+    now_kst = datetime.fromtimestamp(now, KST)
+    for wid, v, sym, ep, st_ts, cl_ts, xr, pj in rows:
+        win_ = SURGE_POST_WIN_MIN if (xr or 0) > 0 else SURGE_POST_MIN
+        done = xr is None or not cl_ts or now - cl_ts >= win_ * 60 or not watch_market_open(v, now_kst)
+        if not done:
+            try:
+                px = ADAPTERS[v].fetch_live_price(sym)
+                if px:
+                    _path_add(wid, (now - st_ts) / 60.0, px / ep - 1)
+            except Exception:
+                pass
+            continue
+        pth = PATHS.pop(wid, None)
+        if pth is None:
+            try:
+                pth = json.loads(pj) if pj else []
+            except Exception:
+                pth = []
+        rs = [x[1] for x in pth]
+        with db() as c:
+            c.execute("UPDATE watch SET path_json=?, mae=?, mfe=?, post_done=1 WHERE wid=?",
+                      (json.dumps(pth) if pth else None, min(rs) if rs else None, max(rs) if rs else None, wid))
+
+
+def _surge_shadow(venue: str, sym: str, m: dict, bench: dict, dchg):
+    """기준에 한 가지만 모자란 후보를 같은 규칙으로 가상 추적 (기준을 낮추면 어떻게 됐을지 학습)"""
+    now = time.time()
+    with db() as c:
+        n = c.execute("SELECT COUNT(*) FROM watch WHERE source='shadow' AND venue=? AND closed=0", (venue,)).fetchone()[0]
+        dup = c.execute("SELECT 1 FROM watch WHERE kind='surge' AND venue=? AND symbol=? AND (closed=0 OR start_ts>=?) LIMIT 1",
+                        (venue, sym, now - SURGE_COOLDOWN_MIN * 60)).fetchone()
+    if n >= SURGE_SHADOW_MAX or dup:
+        return
+    watch_add(venue, sym, m["p"], "SHADOW", source="shadow", wid=f"shadow|{venue}|{sym}|{int(now)}", kind="surge",
+              stop_pct=surge_stop_pct(venue, m), feat=surge_feat(venue, m, bench, dchg))
+
+
+# ---------- 학습 ----------
+def _learn_samples(venue: str) -> list:
+    cutoff = time.time() - SURGE_LEARN_DAYS * 86400
+    with db() as c:
+        rows = c.execute("""SELECT feat_json, exit_ret, closed_ts, source, setup, path_json, stop_pct FROM watch
+                            WHERE kind='surge' AND venue=? AND closed=1 AND exit_ret IS NOT NULL AND feat_json IS NOT NULL AND closed_ts>=?
+                            ORDER BY closed_ts""", (venue, cutoff)).fetchall()
+    out = []
+    for fj, xr, cts, src, setup, pj, sp in rows:
+        try:
+            out.append({"f": json.loads(fj), "y": float(xr), "ts": cts, "src": src, "setup": setup,
+                        "path": json.loads(pj) if pj else None, "stop": sp})
+        except Exception:
+            continue
+    return out
+
+
+def _sim_exit(path: list, stop: float, tm: float, fee: float, max_min: float) -> float:
+    """저장된 가격 경로에 (손절 → 이익 잠금 → 고점 추적 → 시간) 규칙을 적용해 청산 수익률(비용 전)을 구함"""
+    pk = 0.0
+    ts_ = min(stop, SURGE_TRAIL_CAP)
+    for t, r in path:
+        if r > pk:
+            pk = r
+        if r <= -stop:
+            return r
+        if pk >= ts_ * SURGE_LOCK_R:
+            mult = 0.45 if pk >= 3 * ts_ else (0.55 if pk >= 2 * ts_ else 0.7)
+            floor = max(fee, (1 + pk) * (1 - ts_ * mult * tm) - 1)
+            if r <= floor:
+                return r
+        if t >= max_min:
+            return r
+    return path[-1][1]
+
+
+def _learn_model(v: str, S: list, tr: list, te: list, rep: dict) -> list:
+    if len(te) < 12:
+        rep["model"] = "검증 표본 부족"
+        return []
+    mod = _ridge_fit([_feat_vec(s["f"]) for s in tr], np.clip([s["y"] for s in tr], -0.08, 0.15))
+    pt = np.array([_ridge_pred(mod, _feat_vec(s["f"])) for s in te])
+    yt = np.clip([s["y"] for s in te], -0.08, 0.15)
+    corr = float(np.corrcoef(pt, yt)[0, 1]) if pt.std() > 0 and yt.std() > 0 else 0.0
+    order = np.argsort(pt)
+    half = len(pt) // 2
+    bot, top = float(yt[order[:half]].mean()), float(yt[order[half:]].mean())
+    ok = corr >= 0.10 and top > bot
+    rep["model"] = f"검증 상관 {corr:+.2f} · 상위절반 {top*100:+.2f}% vs 하위절반 {bot*100:+.2f}% → {'채택' if ok else '기각 (기존 유지)'}"
+    if not ok:
+        return []
+    full = _ridge_fit([_feat_vec(s["f"]) for s in S], np.clip([s["y"] for s in S], -0.08, 0.15))
+    full.update({"n": len(S), "corr": round(corr, 3)})
+    LRN["model"][v] = full
+    return [f"진입 모델 채택 (검증 상관 {corr:+.2f}, 상위 {top*100:+.2f}% vs 하위 {bot*100:+.2f}%)"]
+
+
+def _learn_thresholds(v: str, tr: list, te: list, rep: dict) -> list:
+    out = []
+    spec = (("volk", SG_VOLK[v], 2.0), ("min3", SG_MIN3[v], 0.003))
+    cur = {"volk": volk_thr(v), "min3": min3_thr(v)}
+    val = {"volk": lambda s: math.exp(s["f"].get("volk_log", 0.0)), "min3": lambda s: s["f"].get("ret3", 0.0) / 100.0}
+    for key, dflt, floor in spec:
+        other = "min3" if key == "volk" else "volk"
+
+        def sub(S, t, key=key, other=other):
+            return [s["y"] for s in S if val[key](s) >= t and val[other](s) >= cur[other]]
+        best = None
+        for mult in (0.7, 0.8, 0.9, 1.0, 1.15, 1.3, 1.5, 1.8):
+            t = dflt * mult
+            ys = sub(tr, t)
+            if len(ys) < 12:
+                continue
+            lcb = float(np.mean(ys) - np.std(ys) / math.sqrt(len(ys)))
+            if best is None or lcb > best[0]:
+                best = (lcb, t, len(ys))
+        if not best:
+            rep[f"thr_{key}"] = "표본 부족"
+            continue
+        t = best[1]
+        yc_tr = sub(tr, cur[key])
+        lcb_cur = float(np.mean(yc_tr) - np.std(yc_tr) / math.sqrt(len(yc_tr))) if len(yc_tr) >= 12 else -1.0
+        yn, yc = sub(te, t), sub(te, cur[key])
+        ok = (len(yn) >= 6 and best[0] > lcb_cur + 0.0015
+              and float(np.mean(yn)) >= (float(np.mean(yc)) if yc else -1.0))
+        rep[f"thr_{key}"] = f"최적 {t:.4g} (현재 {cur[key]:.4g}) · 최근 구간 {len(yn)}건 평균 {np.mean(yn)*100:+.2f}%" + ("" if ok else " → 기각") if yn else f"최적 {t:.4g} · 최근 구간 표본 부족"
+        if ok and abs(t - cur[key]) / cur[key] > 0.05:
+            new = min(1.8 * dflt, max(0.7 * dflt, cur[key] + 0.5 * (t - cur[key])))
+            new = max(new, floor)
+            LRN["thr"][v][key] = new
+            nm = "거래량 기준" if key == "volk" else "3분 상승 기준"
+            out.append(f"{nm} {cur[key]:.4g} → {new:.4g}" + ("배" if key == "volk" else ""))
+    return out
+
+
+def _open_live(v: str) -> list:
+    """아직 진행 중인 급등 추적(수익 중 포함)의 지금까지 경로 → 청산 전에도 실시간으로 학습에 반영"""
+    with db() as c:
+        rows = c.execute("""SELECT wid, stop_pct, feat_json FROM watch WHERE kind='surge' AND venue=? AND closed=0
+                            AND setup IN ('SURGE','SHADOW')""", (v,)).fetchall()
+    out = []
+    for wid, sp, fj in rows:
+        pth = PATHS.get(wid)
+        if not (pth and len(pth) >= 8 and sp and fj):
+            continue
+        try:
+            sm = max(json.loads(fj).get("stopm", 1.0), 0.1)
+        except Exception:
+            sm = 1.0
+        out.append((list(pth), sp / sm))
+    return out
+
+
+def exit_quality(v: str) -> dict:
+    """청산 뒤 경로로 본 청산 품질: 이익 청산 뒤 더 올랐나(너무 일찍), 손절 뒤 되돌아왔나(너무 좁았나)"""
+    with db() as c:
+        rows = c.execute("""SELECT start_ts, closed_ts, exit_ret, path_json, stop_pct FROM watch WHERE kind='surge' AND venue=? AND closed=1
+                            AND post_done=1 AND path_json IS NOT NULL AND exit_ret IS NOT NULL AND closed_ts>=?""",
+                         (v, time.time() - SURGE_LEARN_DAYS * 86400)).fetchall()
+    w_n = w_early = l_n = l_back = 0
+    w_extra = []
+    for st, ct, xr, pj, sp in rows:
+        try:
+            pth = json.loads(pj)
+        except Exception:
+            continue
+        em = (ct - st) / 60.0
+        after = [r for t, r in pth if t >= em]
+        if len(after) < 3:
+            continue
+        if xr > 0:
+            w_n += 1
+            extra = max(after) - (xr + SG_FEE[v])
+            w_extra.append(extra)
+            if extra >= 0.5 * (sp or 0.02):
+                w_early += 1
+        else:
+            l_n += 1
+            if max(after) >= 0:
+                l_back += 1
+    return {"w_n": w_n, "w_early": w_early, "w_extra": float(np.mean(w_extra)) if w_extra else 0.0, "l_n": l_n, "l_back": l_back}
+
+
+def _learn_stops(v: str, S_tr: list, S_te: list, rep: dict) -> list:
+    def usable(S):
+        return [(s["path"], (s["stop"] or 0) / max(s["f"].get("stopm", 1.0), 0.1)) for s in S
+                if s["path"] and len(s["path"]) >= 4 and s["stop"] and s["setup"] in ("SURGE", "SHADOW")]
+    tr, te = usable(S_tr), usable(S_te) + _open_live(v)
+    if len(tr) < 20 or len(te) < 8:
+        rep["stops"] = f"경로 표본 부족 ({len(tr)}+{len(te)})"
+        return []
+    fee, mx = SG_FEE[v], SURGE_TRACK_MAX_MIN
+
+    def mean_net(rows, sm, tm):
+        return float(np.mean([_sim_exit(p, b * sm, tm, fee, mx) - fee for p, b in rows]))
+    cur = (LRN["stopm"][v], LRN["trm"][v])
+    best = max(((sm, tm) for sm in (0.8, 1.0, 1.25, 1.5, 1.8) for tm in (0.7, 1.0, 1.3)), key=lambda g: mean_net(tr, *g))
+    mc, mb = mean_net(te, *cur), mean_net(te, *best)
+    ok = mb >= mc + 0.001
+    rep["stops"] = f"최적 손절×{best[0]} 추적×{best[1]} (시뮬 최근 구간 {mb*100:+.2f}% vs 현재 {mc*100:+.2f}%) → {'반영' if ok else '기각'}"
+    if not ok or best == cur:
+        return []
+    ns_ = min(1.8, max(0.7, cur[0] + 0.5 * (best[0] - cur[0])))
+    nt_ = min(1.6, max(0.6, cur[1] + 0.5 * (best[1] - cur[1])))
+    LRN["stopm"][v], LRN["trm"][v] = round(ns_, 3), round(nt_, 3)
+    return [f"손절폭 배수 {cur[0]:.2f} → {ns_:.2f} · 추적폭 배수 {cur[1]:.2f} → {nt_:.2f}"]
+
+
+def _learn_venue(v: str, force: bool = False) -> list:
+    S = _learn_samples(v)
+    n = len(S)
+    rep = LRN["report"][v] = {"n": n, "time": datetime.now(KST).strftime("%m-%d %H:%M")}
+    if n < SURGE_LEARN_MIN_N:
+        rep["state"] = f"표본 {n}/{SURGE_LEARN_MIN_N} (쌓는 중)"
+        return []
+    if not force and LRN["last_n"][v] and n - LRN["last_n"][v] < SURGE_LEARN_NEW_N:
+        rep["state"] = f"새 표본 {n - LRN['last_n'][v]}/{SURGE_LEARN_NEW_N} (다음 학습 대기)"
+        return []
+    LRN["last_n"][v] = n
+    split = int(n * 0.7)
+    tr, te = S[:split], S[split:]
+    rep["state"] = f"학습 완료 (학습 {len(tr)} · 검증 {len(te)})"
+    ch = []
+    for fn in (lambda: _learn_model(v, S, tr, te, rep), lambda: _learn_thresholds(v, tr, te, rep), lambda: _learn_stops(v, tr, te, rep)):
+        try:
+            ch += fn()
+        except Exception as e:
+            note_error(f"급등 학습 {v}", e)
+    return ch
+
+
+def _learn_export() -> dict:
+    def r(x):
+        return [float(f"{a:.5g}") for a in x]
+    return {"v": 1, "thr": LRN["thr"], "stopm": LRN["stopm"], "trm": LRN["trm"], "adj": SG["adj"],
+            "model": {v: ({"mu": r(m["mu"]), "sd": r(m["sd"]), "w": r(m["w"]), "b": float(f"{m['b']:.5g}"), "n": m.get("n"), "corr": m.get("corr")} if m else None)
+                      for v, m in LRN["model"].items()}}
+
+
+def _learn_apply(d: dict):
+    for v in SUPPORTED_VENUES:
+        LRN["thr"][v] = dict((d.get("thr") or {}).get(v) or {})
+        LRN["stopm"][v] = float((d.get("stopm") or {}).get(v, 1.0))
+        LRN["trm"][v] = float((d.get("trm") or {}).get(v, 1.0))
+        m = (d.get("model") or {}).get(v)
+        LRN["model"][v] = m if m and len(m.get("w", [])) == len(SG_FEATS) else None
+        SG["adj"][v] = float((d.get("adj") or {}).get(v, SG["adj"].get(v, 0.0)))
+
+
+def _learn_save():
+    state_set("surge_learn_json", json.dumps(_learn_export(), ensure_ascii=False))
+
+
+def _learn_load():
+    try:
+        raw = state_get("surge_learn_json")
+        if raw:
+            _learn_apply(json.loads(raw))
+            LRN["restored"] = True
+    except Exception as e:
+        note_error("학습 상태 불러오기", e)
+
+
+def _tg_backup(force: bool = False) -> bool:
+    """학습 상태를 텔레그램에 보내 고정(핀). 재배포로 DB가 지워져도 getChat 으로 복원 가능 (미검증 경로 — 실패해도 동작엔 영향 없음)"""
+    if not (SURGE_BACKUP and TELEGRAM_TOKEN and CHAT_ID):
+        return False
+    body = json.dumps(_learn_export(), ensure_ascii=False, separators=(",", ":"))
+    if body == LRN["backup"] and not force:
+        return False
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+                          json={"chat_id": CHAT_ID, "text": "🧠 급등 학습 상태 백업 (자동 복원용 · 지우지 마세요)\nSURGE_STATE\n" + body,
+                                "disable_notification": True}, timeout=20)
+        mid = (r.json().get("result") or {}).get("message_id") if r.ok else None
+        if mid:
+            requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/pinChatMessage",
+                          json={"chat_id": CHAT_ID, "message_id": mid, "disable_notification": True}, timeout=20)
+            LRN["backup"] = body
+            return True
+    except Exception as e:
+        note_error("학습 백업", e)
+    return False
+
+
+def _tg_restore() -> bool:
+    if LRN["restored"] or not (SURGE_BACKUP and TELEGRAM_TOKEN and CHAT_ID):
+        return False
+    LRN["restored"] = True                                   # 한 번만 시도
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getChat", params={"chat_id": CHAT_ID}, timeout=15)
+        txt = (((r.json().get("result") or {}).get("pinned_message") or {}).get("text") or "") if r.ok else ""
+        if "SURGE_STATE\n" in txt:
+            _learn_apply(json.loads(txt.split("SURGE_STATE\n", 1)[1]))
+            _learn_save()
+            LRN["backup"] = txt.split("SURGE_STATE\n", 1)[1]
+            send_telegram("🧠 고정 메시지에서 학습 상태를 복원했어요 (기준·모델·손절 배수). 표본은 새로 쌓입니다.")
+            return True
+    except Exception as e:
+        note_error("학습 복원", e)
+    return False
+
+
+def surge_learn(force: bool = False):
+    changed = []
+    for v in VENUES:
+        try:
+            for c in _learn_venue(v, force):
+                changed.append(f"{VENUE_META[v][1]}: {c}")
+        except Exception as e:
+            note_error(f"급등 학습 {v}", e)
+    LRN["last"] = datetime.now(KST).strftime("%m-%d %H:%M")
+    _learn_save()
+    if changed:
+        for c in changed:
+            LRN["log"].appendleft(f"{LRN['last']} {c}")
+        send_telegram("🧠 <b>학습 갱신</b> (과거 70% 학습 → 최근 30% 검증 통과분만 반영)\n" + "\n".join(f"• {html.escape(c)}" for c in changed))
+        _tg_backup()
+    return changed
+
+
+def build_learn_reply() -> str:
+    lines = [f"🧠 <b>급등 학습 현황</b> · 마지막 {LRN['last'] or '-'} · 최소 표본 {SURGE_LEARN_MIN_N}건 · 검증 통과분만 반영"]
+    for v in VENUES:
+        icon, name = VENUE_META[v]
+        rep = LRN["report"][v]
+        with db() as c:
+            cnt = dict(c.execute("""SELECT source, COUNT(*) FROM watch WHERE kind='surge' AND venue=? AND closed=1 AND exit_ret IS NOT NULL
+                                    AND feat_json IS NOT NULL AND closed_ts>=? GROUP BY source""", (v, time.time() - SURGE_LEARN_DAYS * 86400)).fetchall())
+        lines.append(f"\n{icon} <b>{name}</b> · 표본 {sum(cnt.values())}건 (실제·선진입 {cnt.get('surge', 0)} · 차단 가상 {cnt.get('virtual', 0)} · 근접 그림자 {cnt.get('shadow', 0)})")
+        lines.append(f"• 상태: {rep.get('state', '학습 전')}")
+        try:
+            with db() as c:
+                op = c.execute("SELECT wid, entry_price FROM watch WHERE kind='surge' AND venue=? AND closed=0 AND source='surge'", (v,)).fetchall()
+            win = sum(1 for wid, _e in op if PATHS.get(wid) and PATHS[wid][-1][1] > 0)
+            q = exit_quality(v)
+            lines.append(f"• 진행 중 {len(op)}건 (수익 중 {win}건) — 청산 전에도 경로를 계속 학습에 반영")
+            if q["w_n"]:
+                lines.append(f"• 이익 청산 {q['w_n']}건 중 {q['w_early']}건은 판 뒤에도 더 올랐어요 (평균 추가 {q['w_extra']*100:+.2f}%)")
+            if q["l_n"]:
+                lines.append(f"• 손절 {q['l_n']}건 중 {q['l_back']}건은 이후 본전 위로 되돌아왔어요 (손절폭 학습에 반영)")
+        except Exception as e:
+            note_error("청산 품질", e)
+        lines.append(f"• 적용 중: 거래량 ≥{volk_thr(v):.2f}배 · 3분 ≥+{min3_thr(v)*100:.2f}% · 손절폭 ×{LRN['stopm'][v]:.2f} · 추적폭 ×{LRN['trm'][v]:.2f}")
+        mod = LRN["model"][v]
+        if mod:
+            top = sorted(zip(SG_FEATS, mod["w"]), key=lambda kv: -abs(kv[1]))[:3]
+            lines.append(f"• 진입 모델: 사용 중 (표본 {mod.get('n')}, 검증 상관 {mod.get('corr')}) · 영향 큰 항목: " + ", ".join(f"{SG_FEAT_KO[k]}{'↑' if w > 0 else '↓'}" for k, w in top))
+        else:
+            lines.append("• 진입 모델: 아직 채택 안 됨 (검증 통과 필요)")
+        for k in ("model", "thr_volk", "thr_min3", "stops"):
+            if rep.get(k):
+                lines.append(f"  - {k.replace('thr_volk', '거래량 기준').replace('thr_min3', '상승폭 기준').replace('model', '모델').replace('stops', '손절·추적')}: {html.escape(str(rep[k]))}")
+    if LRN["log"]:
+        lines.append("\n📝 최근 변경\n" + "\n".join(f"• {html.escape(x)}" for x in list(LRN["log"])[:5]))
+    lines.append(f"\n💾 백업: {'텔레그램 고정 메시지(자동)' if SURGE_BACKUP else '꺼짐'} · {'복원 완료/DB 보유' if LRN['restored'] else '새로 시작'}")
+    return "\n".join(lines)
 
 
 # ---------- 응답 ----------
@@ -4237,8 +4795,15 @@ def build_surge_reply() -> str:
                 lines.append(f"• 시장 흐름({BENCH[v].split('/')[0]}) 30분 {b['ret30']*100:+.2f}% (z {b['z']:+.1f})")
             if st.get("budget_cut"):
                 lines.append("• ⚠️ 시간 제한으로 일부 종목은 이번 회차에서 건너뜀")
-        lines.append(f"• 기준: 거래량 ≥{volk_thr(v):.1f}배(조정 {SG['adj'].get(v, 0):+.2f}) · 3분 ≥+{SG_MIN3[v]*100:.1f}% · 분당 거래대금 ≥{_fmt_money(v, SG_TURN[v])} · 직전 고점 돌파")
+        lines.append(f"• 기준: 거래량 ≥{volk_thr(v):.1f}배(조정 {SG['adj'].get(v, 0):+.2f}) · 3분 ≥+{min3_thr(v)*100:.1f}% · 분당 거래대금 ≥{_fmt_money(v, SG_TURN[v])} · 직전 고점 돌파")
         real, virt = _surge_perf(v, "surge"), _surge_perf(v, "virtual")
+        with db() as c:
+            pre = [x[0] for x in c.execute("""SELECT exit_ret FROM watch WHERE setup IN ('PRE','PRE_UP') AND source='surge' AND venue=? AND closed=1
+                                              AND exit_ret IS NOT NULL AND closed_ts>=?""", (v, time.time() - 7 * 86400)).fetchall()]
+            n_up = c.execute("""SELECT COUNT(*) FROM watch WHERE setup='PRE_UP' AND source='surge' AND venue=? AND start_ts>=?""", (v, time.time() - 7 * 86400)).fetchone()[0]
+            n_all = c.execute("""SELECT COUNT(*) FROM watch WHERE setup IN ('PRE','PRE_UP') AND source='surge' AND venue=? AND start_ts>=?""", (v, time.time() - 7 * 86400)).fetchone()[0]
+        if n_all:
+            lines.append(f"• 🎯 선진입 7일: {n_all}건 중 급등으로 이어짐 {n_up}건 ({n_up/n_all*100:.0f}%) · 청산 {_perf_line(pre)}")
         lines.append(f"• 최근 7일 실제: {_perf_line(real)}")
         if virt:
             verdict = ""
@@ -4298,7 +4863,7 @@ def analyze_surge(v: str, sym: str) -> str:
     return (f"🔎 <b>급등 단타 점검</b> {VENUE_META[v][0]} <b>{nm}</b>\n{head}\n"
             f"• 현재 {fmt_price(v, m['p'])} · 3분 {m['ret3']*100:+.1f}% · 10분 {m['ret10']*100:+.1f}%\n"
             f"• {chk(m['volk'] >= vt)} 거래량 평소의 {m['volk']:.1f}배 (기준 {vt:.1f}배)\n"
-            f"• {chk(m['ret3'] >= SG_MIN3[v])} 3분 상승 {m['ret3']*100:+.1f}% (기준 +{SG_MIN3[v]*100:.1f}%)\n"
+            f"• {chk(m['ret3'] >= min3_thr(v))} 3분 상승 {m['ret3']*100:+.1f}% (기준 +{min3_thr(v)*100:.1f}%)\n"
             f"• {chk(m['breakout'])} 직전 고점 {brk}\n"
             f"• {chk(m['ups'] >= 2 and m['pos'] >= 0.6)} 상승봉 {m['ups']}/3 · 종가 위치 {m['pos']*100:.0f}%\n"
             f"• {chk(m['turn1'] >= SG_TURN[v])} 분당 거래대금 {_fmt_money(v, m['turn1'])} (기준 {_fmt_money(v, SG_TURN[v])})")
@@ -4311,10 +4876,13 @@ def startup_message() -> str:
     return (f"🟢 <b>급등 단타 봇 가동 ({VERSION})</b>\n"
             f"• 대상: 업비트 · 국내 · 미국 — 1분봉 {SURGE_EVERY}초마다 훑기 (순위 API + 업비트 전체 시세)\n"
             f"• 포착: 거래량 급증({SG_VOLK['upbit']:.1f}/{SG_VOLK['kr_stock']:.0f}/{SG_VOLK['us_stock']:.0f}배↑) + 3분 상승 + 직전 고점 돌파 + 매수 우위\n"
-            f"• 진입: 알림 즉시 시장가 · 손절은 변동성 기준 (코인 -1.0~2.5%, 주식 -1.2~3.0%)\n"
-            f"• 청산: 이익 잠금 → 고점 추적, 불발·탄력 없음·윗꼬리 폭발·{SURGE_MAX_HOLD_MIN}분·장 마감 전 정리 (20초 확인, 알림 자동)\n"
+            f"• 진입: 알림 즉시 시장가 · 손절은 변동성 기준 -3~10% (넉넉하게) · 보유 시간·이익 상한 없음\n"
+            f"• 청산: 20초마다 차트를 다시 보고 판단 — 이익 잠금 → 고점 추적, 윗꼬리 폭발·상승 힘 빠짐·장 마감 전 정리 (<b>'샀다' 보내신 종목만 알림</b>, 안 사신 종목도 조용히 추적해 학습)\n"
             f"• 방어: 연속 손절 {SURGE_LOSS_STREAK}회 {SURGE_PAUSE_MIN}분 휴식 · 하루 -{SURGE_DAY_LOSS*100:.0f}%p 한도 · 시장 급락 시 중단 · 쿨다운 {SURGE_COOLDOWN_MIN}분 · 동시 {SURGE_MAX_OPEN}종목\n"
-            f"• 대기 목록: 곧 움직일 후보(돌파 직전·수축 뒤 거래량 증가·BTC 선행)를 {SURGE_WL_TTL}분간 보관하고 적중률 집계\n"
+            f"• 대기 목록: 곧 움직일 후보(돌파 직전·수축 뒤 거래량 증가·BTC 선행)를 {SURGE_WL_TTL}분간 보관하고 적중률 집계"
+            + (" · <b>대기 목록에 먼저 올라온 종목만 급등 알림</b> (SURGE_REQUIRE_WL=0 으로 해제)\n" if SURGE_REQUIRE_WL else "\n") +
+            f"• 🎯 선진입: 대기 목록 '돌파 직전'에 오르는 순간 미리 들어가도록 알림 (같은 손절폭, {SURGE_PRE_MAX_MIN:.0f}분 안에 급등 안 오면 정리, 오면 보유 유지) — SURGE_PRE_ENABLE=0 으로 해제\n"
+            f"• 🧠 학습: 알림·차단·근접 후보를 전부 끝까지 기록 → 표본 {SURGE_LEARN_MIN_N}건부터 진입 모델·거래량/상승폭 기준·손절/추적 폭을 학습 (과거 70%로 학습, 최근 30% 검증 통과분만 반영, /학습)\n"
             f"• 국내는 09:12부터, 미국은 개장 12분 뒤부터 신호가 나와요 (평소 거래량 기준선 확보)\n"
             f"• 한국투자 API: {tok}\n"
             f"• 명령어: /급등 /동행 /분석 종목 /감시 /상태 /도움")
@@ -4325,6 +4893,7 @@ HELP_TXT = ("🧭 <b>명령어</b>\n"
             "• /분석 종목 — 급등 단타 기준으로 점검 (그냥 '삼성전자', 'BTC'처럼 보내도 됨)\n"
             "• 샀다 [가격] — 방금 알림 종목의 매수가 보정 (예: 샀다 · 샀다 71000 · BTC 샀다)\n"
             "• /동행 — 따라가는 종목의 지금 상태\n"
+            "• /학습 — 학습 표본·적용 중인 기준·모델·손절 배수\n"
             "• /감시 종목 [매수가] — 직접 산 종목도 따라가기 · /감시해제 종목\n"
             "• /상태 — 봇 가동·API·텔레그램 상태\n"
             "• /테스트 — 알림 수신 테스트")
@@ -4358,6 +4927,7 @@ def surge_route():
 init_db()
 init_watch_db()
 init_surge_db()
+_learn_load()
 load_chat_id()
 load_feat_model()
 start_background()
