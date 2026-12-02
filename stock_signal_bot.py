@@ -71,7 +71,7 @@ except ImportError:
 #   3) 방어: 연속 손절 휴식·하루 손실 한도·시장 급락 중단·쿨다운·동시 보유 상한, 차단 신호는 가상 추적해 효과 비교
 #   4) 대기 목록(곧 움직일 후보) + 적중률 집계, 거래량 기준 자동 조정, /급등 현황
 # ============================================================
-VERSION = "SURGE-V2.5"
+VERSION = "SURGE-V2.6"
 app = Flask(__name__)
 UTC = timezone.utc
 KST = ZoneInfo("Asia/Seoul")
@@ -94,7 +94,7 @@ SL_COOLDOWN_HOURS = int(os.getenv("SL_COOLDOWN_HOURS", "12"))
 
 # --- 시장·종목 수 ---
 SUPPORTED_VENUES = ("upbit", "kr_stock", "us_stock")
-VENUES = [v.strip() for v in os.getenv("VENUES", "upbit,kr_stock,us_stock").split(",") if v.strip() in SUPPORTED_VENUES]
+VENUES = [v.strip() for v in os.getenv("VENUES", "kr_stock,us_stock").split(",") if v.strip() in SUPPORTED_VENUES]
 CRYPTO_TOP_N = int(os.getenv("CRYPTO_TOP_N", "50"))
 KR_TOP_N = int(os.getenv("KR_TOP_N", "50"))
 US_TOP_N = int(os.getenv("US_TOP_N", "50"))
@@ -2530,6 +2530,7 @@ def start_background():
         threading.Thread(target=boot_learning, daemon=True, name="boot-learning").start()
         threading.Thread(target=rt_loop, daemon=True, name="realtime").start()
     threading.Thread(target=watch_loop, daemon=True, name="watch").start()
+    threading.Thread(target=guard_loop, daemon=True, name="guard").start()
     for i, v in enumerate(VENUES):
         threading.Thread(target=surge_loop, args=(v, 12 + 4 * i), daemon=True, name=f"surge-{v}").start()
 
@@ -3559,6 +3560,12 @@ SURGE_WL_MAX = int(os.getenv("SURGE_WL_MAX", "5"))                # 시장당 �
 SURGE_WL_DIGEST_MIN = int(os.getenv("SURGE_WL_DIGEST_MIN", "30"))   # 같은 시장 후보 알림 최소 간격(분)
 SURGE_WL_SHOW = int(os.getenv("SURGE_WL_SHOW", "3"))               # 한 번에 보여줄 후보 수
 SURGE_WL_KINDS = os.getenv("SURGE_WL_KINDS", "돌파 직전")           # 알림으로 보낼 종류 (쉼표 구분: 돌파 직전,수축 뒤 거래량 증가,BTC 선행). 나머지는 /급등 에서만 보임
+SURGE_DAY_MAX = float(os.getenv("SURGE_DAY_MAX", "0.15"))             # 오늘 이미 이만큼 오른 코인은 선진입 제외 (늦은 추격 방지)
+SURGE_DAY_MAX_STOCK = float(os.getenv("SURGE_DAY_MAX_STOCK", "0.20"))
+SURGE_PRE_BENCH_Z = float(os.getenv("SURGE_PRE_BENCH_Z", "-0.5"))      # 시장(BTC·지수) 흐름이 이보다 약하면 선진입 안 함
+SURGE_PRE_VOLK_UPBIT = float(os.getenv("SURGE_PRE_VOLK_UPBIT", "3.5")) # 코인 선진입은 거래량이 더 확실할 때만
+SURGE_EARLY_ENABLE = os.getenv("SURGE_EARLY_ENABLE", "1") == "1"       # 코인: 20초 사이에 바로 돌파해 버린 종목도 '초입'이면 선진입으로 알림
+SURGE_EARLY_EXT = float(os.getenv("SURGE_EARLY_EXT", "0.008"))         # 직전 고점 위로 이만큼 이내면 초입
 SURGE_WL_NEAR = float(os.getenv("SURGE_WL_NEAR", "0.003"))         # 직전 고점까지 남은 거리 상한
 SURGE_WL_RET3 = float(os.getenv("SURGE_WL_RET3", "0.003"))
 SURGE_WL_VOLK = float(os.getenv("SURGE_WL_VOLK", "2.5"))
@@ -3819,6 +3826,14 @@ def surge_universe(venue: str) -> list:
 
 
 # ---------- 지표 ----------
+def _safe_pat(bars):
+    try:
+        return chart_patterns(bars)
+    except Exception as e:
+        note_error("차트 패턴", e)
+        return {}
+
+
 def surge_metrics(bars: list, venue: str):
     """1분봉 [(ts,o,h,l,c,v)] 오래된 순 → 급등 지표. 마지막 봉은 진행 중일 수 있음"""
     n = len(bars)
@@ -3851,7 +3866,7 @@ def surge_metrics(bars: list, venue: str):
     return {"p": p, "volk": v3 / base, "ret3": p / c[-4] - 1, "ret5": p / c[-6] - 1 if n >= 6 else 0.0,
             "ret10": p / c[-11] - 1 if n >= 11 else p / c[0] - 1, "hi_prev": hi_prev, "breakout": p >= hi_prev * 0.9995,
             "near_hi": hi_prev / p - 1, "pos": pos, "ups": ups, "uw": uw, "rng1": rng / p if p else 0.0, "atr": atr,
-            "turn1": p * v3, "sq": sq, "vtr": vtr, "ts": bars[-1][0]}
+            "turn1": p * v3, "sq": sq, "vtr": vtr, "ts": bars[-1][0], "pat": _safe_pat(bars)}
 
 
 def surge_check(venue: str, m: dict, day_chg=None):
@@ -4119,9 +4134,21 @@ def _wl_add(venue: str, sym: str, kind: str, price: float, note: str) -> bool:
     return True
 
 
+def _pre_ok(venue: str, m: dict, dchg, bench: dict, early: bool = False) -> bool:
+    """선진입 품질 필터: 이미 많이 오른 종목·약한 시장·거래량 약한 신호는 제외"""
+    cap = SURGE_DAY_MAX if venue == "upbit" else SURGE_DAY_MAX_STOCK
+    if dchg is not None and dchg >= cap:
+        return False
+    if bench and bench.get("ok") and bench.get("z", 0.0) <= SURGE_PRE_BENCH_Z:
+        return False
+    if venue == "upbit" and m["volk"] < SURGE_PRE_VOLK_UPBIT:
+        return False
+    return m["pos"] >= (0.65 if venue == "upbit" else 0.6)
+
+
 def surge_pre_entry(venue: str, sym: str, m: dict, note: str, pause) -> bool:
     """대기 목록에 오른 종목에 급등 전 미리 진입 (시간 제한). 성공하면 True"""
-    if pause:
+    if pause or auto_off(venue):
         return False
     reason, _ = _surge_block(venue, sym)
     if reason:
@@ -4136,6 +4163,12 @@ def surge_pre_entry(venue: str, sym: str, m: dict, note: str, pause) -> bool:
     okm, _pm = surge_model_ok(venue, feat)
     if not okm:
         return False
+    try:
+        grade, ctext = confidence(venue, feat)
+    except Exception as e:
+        note_error("확신도", e)
+        grade, ctext = "", ""
+    feat["conf"] = {"A": 2, "B": 1, "C": 0}.get(grade, -1)
     wid = f"surge|{venue}|{sym}|{int(time.time())}"
     watch_add(venue, sym, p, "PRE", source="surge", wid=wid, kind="surge", stop_pct=stop, feat=feat)
     set_last_ctx(venue, sym, p, "PRE", wid)
@@ -4143,6 +4176,8 @@ def surge_pre_entry(venue: str, sym: str, m: dict, note: str, pause) -> bool:
     send_telegram(f"🎯 <b>선진입 후보 · 지금 시장가로 미리 들어가기</b> (급등 전)\n"
                   f"{icon} {vname} · <b>{html.escape(fmt_symbol(venue, sym))}</b>\n"
                   f"• 현재가 <b>{fmt_price(venue, p)}</b> · {html.escape(note)}\n"
+                  + (pat_line(venue, m) + "\n" if pat_line(venue, m) else "")
+                  + (f"• {ctext}\n" if ctext else "") +
                   f"• 손절 <b>{fmt_price(venue, p*(1-stop))}</b> (-{stop*100:.1f}%) · 알림가 {fmt_price(venue, p*(1+0.4*stop))} 넘게 올랐으면 건너뛰세요\n"
                   f"• 사셨으면 '샀다' 보내세요 · 급등이 오면 🚀 <b>보유 유지</b> + 이익 잠금·고점 추적 · {SURGE_PRE_MAX_MIN:.0f}분 안에 안 오면 정리 알림\n"
                   f"• ⚠️ 확인 전 진입이라 불발이 잦을 수 있어요 (/급등 에서 선진입 성적 확인)")
@@ -4213,6 +4248,7 @@ def surge_cycle(venue: str, now_kst: datetime):
     st = SG["v"][venue]
     ok, why = surge_session(venue, now_kst)
     st["time"] = now_kst.strftime("%H:%M:%S")
+    st["ts"] = time.time()
     st["session"], st["why"] = ok, why
     st["budget_cut"] = False
     if not ok:
@@ -4244,6 +4280,13 @@ def surge_cycle(venue: str, now_kst: datetime):
         okc, fails, score = surge_check(venue, m, dchg)
         if okc:
             cands.append((score, sym, m, dchg))
+            if venue == "upbit" and SURGE_EARLY_ENABLE and not pause and not SURGE_FIRE_ALERT and m.get("hi_prev"):
+                ext = m["p"] / m["hi_prev"] - 1
+                if 0 <= ext <= SURGE_EARLY_EXT and _pre_ok(venue, m, dchg, bench):
+                    try:
+                        surge_pre_entry(venue, sym, m, f"돌파 초입: 직전 고점 +{ext*100:.1f}% 위 · 거래량 {m['volk']:.1f}배 (아직 초입)", pause)
+                    except Exception as e:
+                        note_error("초입 선진입", e)
             continue
         for key in SG_REJ_ORDER:
             if key in fails:
@@ -4262,7 +4305,7 @@ def surge_cycle(venue: str, now_kst: datetime):
             pw = _surge_prewatch(venue, m, bench, fails)
             if pw and _wl_add(venue, sym, pw[0], m["p"], pw[1]):
                 kinds_pre = {k.strip() for k in SURGE_PRE_KINDS.split(",") if k.strip()}
-                if SURGE_PRE_ENABLE and pw[0] in kinds_pre and surge_pre_entry(venue, sym, m, pw[1], pause):
+                if SURGE_PRE_ENABLE and pw[0] in kinds_pre and _pre_ok(venue, m, dchg, bench) and surge_pre_entry(venue, sym, m, pw[1], pause):
                     continue
                 SG["wl_pending"][venue].append((sym, pw[0], pw[1]))
     st.update({"symbols": scanned, "uni": len(uni), "cands": len(cands), "rej": dict(rej), "near": near, "pause": pause,
@@ -4319,6 +4362,201 @@ def surge_loop(venue: str, delay: float):
                 note_error(f"급등 {venue}", e)
                 logger.exception("surge cycle error")
         time.sleep(max(3, SURGE_EVERY - (time.time() - t0)))
+
+
+# ============================================================
+# 자율 운영 (V2.6): 확신도 등급 · 자기 점검 · 자동 일시정지/재개 · 일일 성적표
+# ============================================================
+SURGE_GUARD = os.getenv("SURGE_GUARD", "1") == "1"
+AUTO_OFF_DAYS = int(os.getenv("AUTO_OFF_DAYS", "14"))
+AUTO_OFF_MIN_N = int(os.getenv("AUTO_OFF_MIN_N", "15"))        # 이 건수 이상 쌓인 뒤에만 판단 (표본 적을 땐 우연에 휘둘리므로 건드리지 않음)
+AUTO_OFF_AVG = float(os.getenv("AUTO_OFF_AVG", "-0.005"))      # 선진입 평균 -0.5% 이하 이고
+AUTO_OFF_WIN = float(os.getenv("AUTO_OFF_WIN", "0.35"))        # 승률 35% 이하이면 일시정지
+AUTO_OFF_HOURS = int(os.getenv("AUTO_OFF_HOURS", "72"))
+CARD_HHMM = int(os.getenv("CARD_HHMM", "740"))
+CONF_MIN_N = int(os.getenv("CONF_MIN_N", "40"))
+AUTO = {"off": {v: 0.0 for v in SUPPORTED_VENUES}, "since": {v: 0.0 for v in SUPPORTED_VENUES}, "alerted": {}, "card_day": "",
+        "conf_cache": {}, "empty": defaultdict(int), "err0": 0, "err_ts": 0.0, "started": time.time()}
+
+
+def _auto_save():
+    state_set("surge_autooff", json.dumps({"off": AUTO["off"], "since": AUTO["since"], "card_day": AUTO["card_day"]}))
+
+
+def _auto_load():
+    try:
+        raw = state_get("surge_autooff")
+        if raw:
+            d = json.loads(raw)
+            for k in ("off", "since"):
+                for v, x in (d.get(k) or {}).items():
+                    if v in AUTO[k]:
+                        AUTO[k][v] = float(x)
+            AUTO["card_day"] = d.get("card_day", "")
+    except Exception as e:
+        note_error("자율 상태 복원", e)
+
+
+def auto_off(venue: str) -> bool:
+    return time.time() < AUTO["off"].get(venue, 0.0)
+
+
+def _conf_samples(venue: str) -> list:
+    c = AUTO["conf_cache"].get(venue)
+    if c and time.time() - c[0] < 300:
+        return c[1]
+    S = _learn_samples(venue)
+    AUTO["conf_cache"][venue] = (time.time(), S)
+    return S
+
+
+def confidence(venue: str, feat: dict):
+    """확신도 등급: 지금과 비슷했던 과거 기록(가장 가까운 k건)의 실제 승률·평균. → (등급 'A'/'B'/'C'/'', 설명)"""
+    S = _conf_samples(venue)
+    n = len(S)
+    if n < CONF_MIN_N:
+        return "", f"확신도 산출 전 (기록 {n}/{CONF_MIN_N}건 쌓는 중)"
+    X = np.array([_feat_vec(x["f"]) for x in S], float)
+    mu, sd = X.mean(0), X.std(0) + 1e-9
+    z = (X - mu) / sd
+    q = (np.array(_feat_vec(feat), float) - mu) / sd
+    k = max(10, min(30, n // 5))
+    idx = np.argsort(((z - q) ** 2).sum(1))[:k]
+    ys = np.array([S[j]["y"] for j in idx])
+    win, avg = float((ys > 0).mean()), float(ys.mean())
+    g = "A" if (win >= 0.60 and avg >= 0.004) else ("B" if (win >= 0.50 and avg > 0) else "C")
+    return g, f"확신도 <b>{g}</b> · 비슷했던 과거 {k}건 중 {int((ys > 0).sum())}건 수익 (평균 {avg*100:+.2f}%)"
+
+
+def _pre_rows(venue: str, since: float):
+    with db() as c:
+        return c.execute("""SELECT symbol, exit_ret, feat_json, closed_ts FROM watch
+                            WHERE kind='surge' AND source='surge' AND setup IN ('PRE','PRE_UP') AND venue=? AND closed=1
+                              AND exit_ret IS NOT NULL AND closed_ts>=?""", (venue, since)).fetchall()
+
+
+def auto_review():
+    """선진입 성적이 나쁘면 일시정지, 시간이 지나면 재개 알림. 새 표본(정지 이후)이 충분히 쌓였을 때만 판단"""
+    now = time.time()
+    for v in VENUES:
+        icon, name = VENUE_META[v]
+        if AUTO["off"][v] and now >= AUTO["off"][v]:
+            AUTO["off"][v] = 0.0
+            _auto_save()
+            send_telegram(f"▶️ <b>자동 재개</b> {icon} {name} · 정지 기간이 지나 선진입을 다시 켭니다. 이후 새 성적이 나쁘면 다시 멈춰요.")
+        if auto_off(v):
+            continue
+        since = max(now - AUTO_OFF_DAYS * 86400, AUTO["since"][v])
+        ys = [r[1] for r in _pre_rows(v, since)]
+        if len(ys) < AUTO_OFF_MIN_N:
+            continue
+        avg, win = sum(ys) / len(ys), sum(1 for y in ys if y > 0) / len(ys)
+        if avg <= AUTO_OFF_AVG and win <= AUTO_OFF_WIN:
+            AUTO["off"][v] = now + AUTO_OFF_HOURS * 3600
+            AUTO["since"][v] = now
+            _auto_save()
+            send_telegram(f"⏸ <b>자동 일시정지</b> {icon} {name}\n• 최근 선진입 {len(ys)}건 · 승률 {win*100:.0f}% · 평균 {avg*100:+.2f}%\n"
+                          f"• 지금 장에서는 이 규칙이 안 맞는 것으로 보고 {AUTO_OFF_HOURS}시간 신규 선진입을 멈춥니다 (조용히 가상 추적·학습은 계속)\n"
+                          f"• 보유 중인 종목 감시는 그대로예요")
+
+
+def _warn(key: str, text: str, cool: int = 7200):
+    now = time.time()
+    if now - AUTO["alerted"].get(key, 0) < cool:
+        return
+    AUTO["alerted"][key] = now
+    send_telegram(text)
+
+
+def guard_check():
+    """자기 점검: 스캔이 멈췄거나 시세가 0종목이거나 오류가 몰리면 직접 알림"""
+    now_kst = datetime.now(KST)
+    now = time.time()
+    if now - AUTO["started"] < 600:
+        return
+    for v in VENUES:
+        ok, _why = surge_session(v, now_kst)
+        if not ok:
+            AUTO["empty"][v] = 0
+            continue
+        icon, name = VENUE_META[v]
+        st = SG["v"].get(v) or {}
+        ts = st.get("ts", 0)
+        if not ts or now - ts > 240:
+            _warn(f"stale_{v}", f"🩺 <b>점검 경고</b> {icon} {name} · 장중인데 {int((now-ts)/60) if ts else '?'}분째 스캔 기록이 없어요. 서버가 잠들었거나 스레드가 멈췄을 수 있어요 (Render 로그 확인).")
+            continue
+        if st.get("symbols", 1) == 0:
+            AUTO["empty"][v] += 1
+        else:
+            AUTO["empty"][v] = 0
+        if AUTO["empty"][v] >= 3:
+            _warn(f"empty_{v}", f"🩺 <b>점검 경고</b> {icon} {name} · 최근 스캔에서 시세를 받은 종목이 0개예요. KIS 키·토큰 만료나 API 장애를 확인하세요. 이 상태에서는 알림이 안 오는 게 '신호 없음'이 아니라 '고장'이에요.")
+    if SG["err"] - AUTO["err0"] >= 25 and now - AUTO["err_ts"] > 600:
+        _warn("errs", f"🩺 <b>점검 경고</b> 최근 10분 사이 오류 {SG['err'] - AUTO['err0']}건. /상태 로 최근 오류를 확인하세요.", cool=3600)
+    if now - AUTO["err_ts"] > 600:
+        AUTO["err0"], AUTO["err_ts"] = SG["err"], now
+
+
+def scorecard():
+    """하루 한 번(기본 07:40) 어제~오늘 성적 요약"""
+    now = time.time()
+    since = now - 86400
+    lines = [f"📒 <b>일일 성적표</b> · {datetime.now(KST).strftime('%m-%d %H:%M')} (최근 24시간)"]
+    any_ = False
+    for v in VENUES:
+        icon, name = VENUE_META[v]
+        rows = _pre_rows(v, since)
+        ys = [r[1] for r in rows]
+        if not ys:
+            lines.append(f"{icon} {name}: 청산된 선진입 없음" + (" · ⏸ 자동 정지 중" if auto_off(v) else ""))
+            continue
+        any_ = True
+        w = sum(1 for y in ys if y > 0)
+        lines.append(f"{icon} {name}: 선진입 {len(ys)}건 · 승 {w} / 패 {len(ys)-w} · 평균 {sum(ys)/len(ys)*100:+.2f}% · 합 {sum(ys)*100:+.1f}%p" + (" · ⏸ 자동 정지 중" if auto_off(v) else ""))
+        by = defaultdict(list)
+        for sym, y, fj, _ in rows:
+            try:
+                g = {2: "A", 1: "B", 0: "C"}.get(int((json.loads(fj) or {}).get("conf", -1)), "")
+            except Exception:
+                g = ""
+            if g:
+                by[g].append(y)
+        if by:
+            lines.append("  확신도별: " + " · ".join(f"{g} {len(by[g])}건 승률 {sum(1 for y in by[g] if y>0)/len(by[g])*100:.0f}%" for g in "ABC" if by.get(g)))
+        top = sorted(rows, key=lambda r: -r[1])
+        lines.append(f"  최고 {fmt_symbol(v, top[0][0])} {top[0][1]*100:+.1f}% · 최악 {fmt_symbol(v, top[-1][0])} {top[-1][1]*100:+.1f}%")
+    sh = []
+    for v in VENUES:
+        sh += [r for r in _surge_perf(v, source="surge", days=1)]
+    lines.append("• 학습: " + " · ".join(f"{VENUE_META[v][1]} {LRN['report'][v].get('state', '대기')}" for v in VENUES))
+    if not any_:
+        lines.append("• 어제는 청산된 선진입이 없어요. 장이 약했거나 조건에 맞는 종목이 없던 날이에요.")
+    lines.append(f"• 오류 누적 {SG['err']} · 학습 백업 {'ON' if SURGE_BACKUP else 'OFF'}")
+    send_telegram("\n".join(lines))
+
+
+def guard_loop():
+    time.sleep(90)
+    _auto_load()
+    last_review = 0.0
+    while True:
+        try:
+            if SURGE_GUARD and SURGE_ENABLE:
+                guard_check()
+                now = time.time()
+                if now - last_review > 1800:
+                    last_review = now
+                    auto_review()
+                n = datetime.now(KST)
+                today = n.strftime("%Y-%m-%d")
+                if n.hour * 100 + n.minute >= CARD_HHMM and AUTO["card_day"] != today and n.weekday() < 6:
+                    AUTO["card_day"] = today
+                    _auto_save()
+                    scorecard()
+        except Exception as e:
+            note_error("자율 운영", e)
+        time.sleep(120)
+
 
 
 # ---------- 성적·자동 튜닝 ----------
@@ -4389,7 +4627,112 @@ SG_FEAT_KO = {"volk_log": "거래량 배수", "ret3": "3분 상승", "ret10": "1
 PATHS = {}
 LRN = {"thr": {v: {} for v in SUPPORTED_VENUES}, "stopm": {v: 1.0 for v in SUPPORTED_VENUES}, "trm": {v: 1.0 for v in SUPPORTED_VENUES},
        "model": {v: None for v in SUPPORTED_VENUES}, "report": {v: {} for v in SUPPORTED_VENUES}, "last_n": {v: 0 for v in SUPPORTED_VENUES},
-       "log": deque(maxlen=15), "restored": False, "backup": "", "last": None}
+       "log": deque(maxlen=15), "restored": False, "backup": "", "last": None, "pat": {v: [] for v in SUPPORTED_VENUES}}
+
+
+# ---------- 차트 지식 라이브러리 (1분봉 패턴 29개 · 학습이 돈 되는 것만 골라 씀) ----------
+PAT_KO = {
+    "pt_align": "단기 정배열(5>10>20)", "pt_above20": "20선 위", "pt_ma_up": "10선 상승중", "pt_brk20": "20봉 신고가 돌파",
+    "pt_brk40": "40봉 신고가 돌파", "pt_box": "박스권 돌파", "pt_vol15": "거래량 급증 1.5배", "pt_vol3": "거래량 폭증 3배",
+    "pt_vol_dry": "거래량 마름 뒤", "pt_rsi3_low": "RSI3 과매도", "pt_rsi_mid": "RSI 강세구간", "pt_rsi_hot": "RSI 과열",
+    "pt_macd_x": "MACD 골든크로스", "pt_macd_pos": "MACD 0선 위", "pt_bb_sq": "볼린저 수축", "pt_bb_up": "볼린저 상단 돌파",
+    "pt_bb_rev": "볼린저 하단 복귀", "pt_atr_sq": "변동성 수축", "pt_bigbull": "장대양봉", "pt_hammer": "망치형",
+    "pt_engulf": "상승 장악형", "pt_gapup": "갭 상승 양봉", "pt_3down_bull": "3연속 하락 뒤 양봉", "pt_inside_brk": "인사이드바 돌파",
+    "pt_pull20": "20선 지지 반등", "pt_dev20": "20선 아래 이격", "pt_dump_prev": "직전 급락 뒤", "pt_str3": "5선 위 3연속",
+    "pt_hh_hl": "고점·저점 동시 상승"}
+PAT_KEYS = list(PAT_KO)
+
+
+def _sma_arr(x, n):
+    o = np.full(len(x), np.nan)
+    if len(x) >= n:
+        cs = np.cumsum(np.insert(x, 0, 0.0))
+        o[n - 1:] = (cs[n:] - cs[:-n]) / n
+    return o
+
+
+def _ema_arr(x, n):
+    k, o = 2 / (n + 1), np.empty(len(x))
+    o[0] = x[0]
+    for i in range(1, len(x)):
+        o[i] = x[i] * k + o[i - 1] * (1 - k)
+    return o
+
+
+def _rsi_arr(c, n):
+    dl = np.diff(c, prepend=c[0])
+    au, ad = _sma_arr(np.where(dl > 0, dl, 0.0), n), _sma_arr(np.where(dl < 0, -dl, 0.0), n)
+    with np.errstate(all="ignore"):
+        return 100 - 100 / (1 + au / ad)
+
+
+def chart_patterns(bars: list) -> dict:
+    """1분봉 [(ts,o,h,l,c,v)] → {패턴키: 0/1}. 마지막 봉(현재) 기준, 과거 정보만 사용. 계산 불가 항목은 0"""
+    out = {k: 0 for k in PAT_KEYS}
+    n = len(bars)
+    if n < 22:
+        return out
+    o = np.array([b[1] for b in bars], float); h = np.array([b[2] for b in bars], float)
+    l = np.array([b[3] for b in bars], float); c = np.array([b[4] for b in bars], float); v = np.array([b[5] for b in bars], float)
+    i = n - 1
+    with np.errstate(all="ignore"):
+        s5, s10, s20 = _sma_arr(c, 5), _sma_arr(c, 10), _sma_arr(c, 20)
+        pc = np.roll(c, 1); pc[0] = c[0]
+        tr = np.maximum(h - l, np.maximum(abs(h - pc), abs(l - pc)))
+        a5, a20 = _sma_arr(tr, 5)[i], _sma_arr(tr, 20)[i]
+        r3, r14 = _rsi_arr(c, 3)[i], _rsi_arr(c, 14)[i] if n >= 15 else np.nan
+        macd = _ema_arr(c, 12) - _ema_arr(c, 26)
+        sig = _ema_arr(macd, 9)
+        sd = np.array([c[j - 19:j + 1].std() for j in range(19, n)])
+        bw = np.concatenate([np.full(19, np.nan), 4 * sd / s20[19:]])
+        up, lo_b = s20 + 2 * np.concatenate([np.full(19, np.nan), sd]), s20 - 2 * np.concatenate([np.full(19, np.nan), sd])
+        vavg = float(np.mean(v[-21:-1])) or 1e-9
+        body, rng = abs(c[i] - o[i]), max(h[i] - l[i], 1e-12)
+        lw, uw_ = min(o[i], c[i]) - l[i], h[i] - max(o[i], c[i])
+        f = {
+            "pt_align": s5[i] > s10[i] > s20[i],
+            "pt_above20": c[i] > s20[i],
+            "pt_ma_up": s10[i] > s10[i - 5],
+            "pt_brk20": c[i] > h[i - 20:i].max(),
+            "pt_brk40": n >= 42 and c[i] > h[i - 40:i].max(),
+            "pt_box": (h[i - 20:i].max() - l[i - 20:i].min()) / c[i] < 0.03 and c[i] > h[i - 20:i].max(),
+            "pt_vol15": v[i] > 1.5 * vavg, "pt_vol3": v[i] > 3 * vavg,
+            "pt_vol_dry": np.mean(v[i - 8:i - 3]) < 0.7 * vavg,
+            "pt_rsi3_low": r3 < 15, "pt_rsi_mid": 50 <= r14 <= 70, "pt_rsi_hot": r14 > 70,
+            "pt_macd_x": n >= 35 and macd[i] > sig[i] and macd[i - 1] <= sig[i - 1],
+            "pt_macd_pos": n >= 35 and macd[i] > 0,
+            "pt_bb_sq": n >= 40 and bw[i] <= 1.1 * np.nanmin(bw[i - 20:i + 1]),
+            "pt_bb_up": c[i] > up[i], "pt_bb_rev": c[i - 1] < lo_b[i - 1] and c[i] > lo_b[i],
+            "pt_atr_sq": a5 < 0.8 * a20,
+            "pt_bigbull": (c[i] - o[i]) > 1.5 * a20 and c[i] >= h[i] - 0.2 * rng,
+            "pt_hammer": lw > 2 * body and uw_ < body + 0.1 * rng and c[i] < s20[i],
+            "pt_engulf": c[i] > o[i] and o[i - 1] > c[i - 1] and c[i] > o[i - 1] and o[i] < c[i - 1],
+            "pt_gapup": o[i] > h[i - 1] * 1.002 and c[i] > o[i],
+            "pt_3down_bull": c[i - 1] < c[i - 2] < c[i - 3] and c[i] > o[i],
+            "pt_inside_brk": h[i - 1] < h[i - 2] and l[i - 1] > l[i - 2] and c[i] > h[i - 1],
+            "pt_pull20": l[i] <= 1.001 * s20[i] and c[i] > s20[i] and s20[i] > s20[i - 5],
+            "pt_dev20": c[i] < 0.985 * s20[i],
+            "pt_dump_prev": c[i - 1] / c[i - 2] - 1 < -0.01,
+            "pt_str3": bool((c[i - 2:i + 1] > s5[i - 2:i + 1]).all()),
+            "pt_hh_hl": h[i] > h[i - 3] and l[i] > l[i - 3] and h[i - 1] > h[i - 4] and l[i - 1] > l[i - 4],
+        }
+    for k, val in f.items():
+        try:
+            out[k] = 1 if bool(val) else 0
+        except Exception:
+            out[k] = 0
+    return out
+
+
+def pat_line(venue: str, m: dict, maxn: int = 4) -> str:
+    """알림용: 지금 켜진 패턴. 학습에서 돈 되는 것으로 검증된 패턴은 ⭐"""
+    on = [k for k in PAT_KEYS if (m.get("pat") or {}).get(k)]
+    good = {x["key"] for x in LRN["pat"].get(venue, [])}
+    on.sort(key=lambda k: (k not in good, PAT_KEYS.index(k)))
+    if not on:
+        return ""
+    return "• 차트: " + " · ".join(("⭐" if k in good else "") + PAT_KO[k] for k in on[:maxn]) + (f" 외 {len(on)-maxn}개" if len(on) > maxn else "")
+
 
 
 def min3_thr(venue: str) -> float:
@@ -4399,7 +4742,8 @@ def min3_thr(venue: str) -> float:
 
 def surge_feat(venue: str, m: dict, bench: dict, dchg, pre: int = 0) -> dict:
     hr = datetime.fromtimestamp(time.time(), KST).hour
-    return {"volk_log": math.log(max(m["volk"], 0.1)), "ret3": m["ret3"] * 100, "ret10": m["ret10"] * 100, "pos": m["pos"], "ups": m["ups"],
+    pt = {k: int((m.get("pat") or {}).get(k, 0)) for k in PAT_KEYS}
+    return {**pt, "volk_log": math.log(max(m["volk"], 0.1)), "ret3": m["ret3"] * 100, "ret10": m["ret10"] * 100, "pos": m["pos"], "ups": m["ups"],
             "uw": m["uw"], "turn_log": math.log10(max(m["turn1"], 1.0) / SG_TURN[venue]), "sq": min(m["sq"], 3.0), "vtr": min(m["vtr"], 6.0),
             "near_hi": max(-5.0, min(5.0, m["near_hi"] * 100)), "atr": m["atr"] * 100,
             "bench_z": max(-3.0, min(3.0, (bench or {}).get("z", 0.0))), "dchg": max(-3.0, min(3.0, (dchg or 0.0) * 10)), "pre": pre,
@@ -4411,8 +4755,8 @@ def _bench_cached(venue: str) -> dict:
     return (SG["bench"].get(venue) or (0, {}))[1]
 
 
-def _feat_vec(f: dict) -> list:
-    return [float(f.get(k, 0.0) or 0.0) for k in SG_FEATS]
+def _feat_vec(f: dict, keys=None) -> list:
+    return [float(f.get(k, 0.0) or 0.0) for k in (keys or SG_FEATS)]
 
 
 def _ridge_fit(X, y, lam: float = 10.0) -> dict:
@@ -4433,7 +4777,7 @@ def surge_model_ok(venue: str, f: dict):
     mod = LRN["model"].get(venue)
     if not (SURGE_MODEL_GATE and mod):
         return True, None
-    p = _ridge_pred(mod, _feat_vec(f))
+    p = _ridge_pred(mod, _feat_vec(f, mod.get("keys")))
     return p >= SURGE_MODEL_MIN, p
 
 
@@ -4522,12 +4866,38 @@ def _sim_exit(path: list, stop: float, tm: float, fee: float, max_min: float) ->
     return path[-1][1]
 
 
+def _pick_patterns(tr: list, te: list) -> list:
+    """차트 패턴 중 '켜졌을 때 평균 수익이 전체보다 확실히 높고, 최근 구간에서도 유지'되는 것만 (우연 걸러내기: t≥2.5)"""
+    if len(tr) < 30:
+        return []
+    ytr = np.clip([s["y"] for s in tr], -0.08, 0.15); yte = np.clip([s["y"] for s in te], -0.08, 0.15)
+    base, base_te, out = float(ytr.mean()), (float(yte.mean()) if len(yte) else 0.0), []
+    for k in PAT_KEYS:
+        idx = [j for j, s in enumerate(tr) if s["f"].get(k)]
+        if len(idx) < 12:
+            continue
+        y = ytr[idx]
+        se = float(y.std(ddof=1)) / math.sqrt(len(y)) if len(y) > 1 else 9.9
+        t = (float(y.mean()) - base) / se if se > 0 else 0.0
+        ti = [j for j, s in enumerate(te) if s["f"].get(k)]
+        ok_te = len(ti) >= 4 and float(yte[ti].mean()) >= base_te
+        if t >= 2.5 and float(y.mean()) - base >= 0.002 and ok_te:
+            out.append({"key": k, "n": len(y), "mean": float(y.mean()), "base": base, "t": round(t, 1)})
+    out.sort(key=lambda x: -x["t"])
+    return out[:8]
+
+
 def _learn_model(v: str, S: list, tr: list, te: list, rep: dict) -> list:
     if len(te) < 12:
         rep["model"] = "검증 표본 부족"
         return []
-    mod = _ridge_fit([_feat_vec(s["f"]) for s in tr], np.clip([s["y"] for s in tr], -0.08, 0.15))
-    pt = np.array([_ridge_pred(mod, _feat_vec(s["f"])) for s in te])
+    pats = _pick_patterns(tr, te)
+    keys = SG_FEATS + [x["key"] for x in pats]
+    rep["pat"] = (", ".join(f"{PAT_KO[x['key']]}({x['mean']*100:+.2f}% vs 평균 {x['base']*100:+.2f}%, n={x['n']})" for x in pats)
+                  if pats else "돈 되는 것으로 확인된 패턴 아직 없음")
+    LRN["pat"][v] = pats
+    mod = _ridge_fit([_feat_vec(s["f"], keys) for s in tr], np.clip([s["y"] for s in tr], -0.08, 0.15))
+    pt = np.array([_ridge_pred(mod, _feat_vec(s["f"], keys)) for s in te])
     yt = np.clip([s["y"] for s in te], -0.08, 0.15)
     corr = float(np.corrcoef(pt, yt)[0, 1]) if pt.std() > 0 and yt.std() > 0 else 0.0
     order = np.argsort(pt)
@@ -4537,8 +4907,8 @@ def _learn_model(v: str, S: list, tr: list, te: list, rep: dict) -> list:
     rep["model"] = f"검증 상관 {corr:+.2f} · 상위절반 {top*100:+.2f}% vs 하위절반 {bot*100:+.2f}% → {'채택' if ok else '기각 (기존 유지)'}"
     if not ok:
         return []
-    full = _ridge_fit([_feat_vec(s["f"]) for s in S], np.clip([s["y"] for s in S], -0.08, 0.15))
-    full.update({"n": len(S), "corr": round(corr, 3)})
+    full = _ridge_fit([_feat_vec(s["f"], keys) for s in S], np.clip([s["y"] for s in S], -0.08, 0.15))
+    full.update({"n": len(S), "corr": round(corr, 3), "keys": keys})
     LRN["model"][v] = full
     return [f"진입 모델 채택 (검증 상관 {corr:+.2f}, 상위 {top*100:+.2f}% vs 하위 {bot*100:+.2f}%)"]
 
@@ -4681,8 +5051,9 @@ def _learn_export() -> dict:
     def r(x):
         return [float(f"{a:.5g}") for a in x]
     return {"v": 1, "thr": LRN["thr"], "stopm": LRN["stopm"], "trm": LRN["trm"], "adj": SG["adj"],
-            "model": {v: ({"mu": r(m["mu"]), "sd": r(m["sd"]), "w": r(m["w"]), "b": float(f"{m['b']:.5g}"), "n": m.get("n"), "corr": m.get("corr")} if m else None)
-                      for v, m in LRN["model"].items()}}
+            "model": {v: ({"mu": r(m["mu"]), "sd": r(m["sd"]), "w": r(m["w"]), "b": float(f"{m['b']:.5g}"), "n": m.get("n"), "corr": m.get("corr"),
+                             "keys": m.get("keys")} if m else None) for v, m in LRN["model"].items()},
+            "pat": LRN["pat"]}
 
 
 def _learn_apply(d: dict):
@@ -4691,7 +5062,8 @@ def _learn_apply(d: dict):
         LRN["stopm"][v] = float((d.get("stopm") or {}).get(v, 1.0))
         LRN["trm"][v] = float((d.get("trm") or {}).get(v, 1.0))
         m = (d.get("model") or {}).get(v)
-        LRN["model"][v] = m if m and len(m.get("w", [])) == len(SG_FEATS) else None
+        LRN["model"][v] = m if m and len(m.get("w", [])) == len(m.get("keys") or SG_FEATS) else None
+        LRN["pat"][v] = list((d.get("pat") or {}).get(v) or [])
         SG["adj"][v] = float((d.get("adj") or {}).get(v, SG["adj"].get(v, 0.0)))
 
 
@@ -4792,10 +5164,12 @@ def build_learn_reply() -> str:
         lines.append(f"• 적용 중: 거래량 ≥{volk_thr(v):.2f}배 · 3분 ≥+{min3_thr(v)*100:.2f}% · 손절폭 ×{LRN['stopm'][v]:.2f} · 추적폭 ×{LRN['trm'][v]:.2f}")
         mod = LRN["model"][v]
         if mod:
-            top = sorted(zip(SG_FEATS, mod["w"]), key=lambda kv: -abs(kv[1]))[:3]
-            lines.append(f"• 진입 모델: 사용 중 (표본 {mod.get('n')}, 검증 상관 {mod.get('corr')}) · 영향 큰 항목: " + ", ".join(f"{SG_FEAT_KO[k]}{'↑' if w > 0 else '↓'}" for k, w in top))
+            top = sorted(zip(mod.get("keys") or SG_FEATS, mod["w"]), key=lambda kv: -abs(kv[1]))[:3]
+            lines.append(f"• 진입 모델: 사용 중 (표본 {mod.get('n')}, 검증 상관 {mod.get('corr')}) · 영향 큰 항목: " + ", ".join(f"{SG_FEAT_KO.get(k) or PAT_KO.get(k, k)}{'↑' if w > 0 else '↓'}" for k, w in top))
         else:
             lines.append("• 진입 모델: 아직 채택 안 됨 (검증 통과 필요)")
+        pl = LRN["pat"].get(v) or []
+        lines.append("• ⭐ 돈 되는 차트 패턴: " + (", ".join(PAT_KO[x["key"]] for x in pl) if pl else "아직 검증 통과한 패턴 없음 (표본이 쌓이면 29개 중 골라냄)"))
         for k in ("model", "thr_volk", "thr_min3", "stops"):
             if rep.get(k):
                 lines.append(f"  - {k.replace('thr_volk', '거래량 기준').replace('thr_min3', '상승폭 기준').replace('model', '모델').replace('stops', '손절·추적')}: {html.escape(str(rep[k]))}")
